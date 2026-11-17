@@ -32,27 +32,34 @@ Para gravar, conecte a placa e use `idf.py -p COMx flash monitor`, substituindo
    encoders e inicializa o BMI160 e os dois ToF. O ToF dianteiro recebe o
    endereço `0x30`; o traseiro permanece em `0x29`. Cada sensor precisa de
    uma linha XSHUT independente.
-2. O scanner do 28BYJ-48 percorre a faixa angular configurada e volta no
-   sentido contrário. As leituras dos dois ToF são associadas ao ângulo da
-   cabeça e projetadas para obter distâncias laterais e frontais.
-3. A tarefa da IMU lê gyro e acelerômetro a 100 Hz. O gyro compensa as curvas;
-   uma aceleração acima do limiar trava os motores das rodas até reiniciar.
-4. As interrupções dos canais A/B dos encoders contam as transições em
-   quadratura. A cada ciclo de controle, os pulsos estimam a velocidade das
-   rodas e alimentam controladores PI independentes.
-5. O controle a 50 Hz reduz a velocidade diante de obstáculos, para se as
-   leituras estiverem ausentes/velhas ou muito próximas e corrige a direção
-   pela diferença de distância às paredes.
-6. A telemetria serial mostra ângulo do scanner, leituras da IMU e ToF e
-   contadores dos encoders.
+2. O scanner do 28BYJ-48 percorre a faixa angular configurada. Cada leitura
+   ToF válida é compensada com a pose estimada naquele instante e adicionada
+   a uma nuvem local em coordenadas globais.
+3. A tarefa de percepção ajusta as paredes esquerda e direita por TLS,
+   calcula erro lateral e de rumo e estima curvatura em bins à frente.
+4. A tarefa da IMU lê gyro e acelerômetro a 100 Hz. O EKF de quatro estados
+   prevê pose e bias Z do gyro com encoder/IMU, corrige a pose com distâncias
+   ToF às paredes e rejeita inovações inconsistentes pelo teste de Mahalanobis.
+5. Na primeira volta, o firmware guarda em RAM pontos da linha central. Ao
+   fechar a volta, calcula curvatura e um perfil cíclico de velocidade com
+   limites de aderência, aceleração e frenagem. O controle local continua
+   limitando a velocidade por obstáculos e pela varredura visível.
+6. O controlador de Lyapunov calcula a velocidade angular; a cinemática
+   diferencial gera as referências das rodas, atendidas por controladores PID
+   com discretização Tustin, feedforward por roda, saturação e anti-windup.
+7. As interrupções dos canais A/B dos encoders contam transições em
+   quadratura. O supervisor preserva parada por emergência, impacto,
+   obstáculos, falha ou dados desatualizados.
+8. A telemetria serial mostra pose/EKF, bias estimado, erros de trajetória, ângulo do
+   scanner, leituras dos sensores e contadores dos encoders.
 
 ### Tarefas e núcleos
 
 | Tarefa | Frequência | Núcleo |
 | --- | ---: | ---: |
 | IMU | 100 Hz | 1 |
-| Controle das rodas | 50 Hz | 1 |
-| Leitura/projeção dos ToF | 100 Hz | 0 |
+| Controle, odometria e EKF | 100 Hz | 1 |
+| Leitura dos ToF e ajuste TLS | 100 Hz (polling; sensores a cada 25 ms) | 0 |
 | Scanner do motor de passo | passo a cada 3 ms | 0 |
 | Telemetria | 5 Hz | 0 |
 
@@ -70,8 +77,9 @@ para calibrar os valores abaixo.
 | --- | --- |
 | Placa/ligações | GPIOs de I2C, encoders, TB6612, ULN2003, XSHUT e botão de emergência |
 | Rodas | diâmetro, distância entre rodas, linhas do encoder, relação do redutor e sinais A/B |
-| Motores DC | velocidade máxima, limites PWM e ganhos/termo estático do PI |
-| Seguidor de paredes | ganhos de centralização e gyro, limites de velocidade, distâncias e validade ToF |
+| Motores DC | velocidade máxima, limites PWM, ganhos PID, deadzone e `K_ESC` por roda |
+| Navegação | bias inicial/ruído do gyro, covariâncias do EKF, limiar Mahalanobis, parâmetros TLS e geometria dos ToF |
+| Trajetória | limites de aceleração/frenagem, margem lateral, atrito, ganhos de Lyapunov, capacidade e fechamento do mapa |
 | BMI160 | endereço I2C, sinais dos eixos, bias Z e limiar de impacto |
 | Scanner | passos por volta, limite de varredura e ordem/sinais das bobinas |
 | ToF | endereços, orientação dos sensores, faixa e temporização |
@@ -89,6 +97,33 @@ traseiro, ambos presos à mesma cabeça. Se a montagem for diferente, ajuste
 `TOF_FRONT_MOUNT_ANGLE_DEG` e `TOF_REAR_MOUNT_ANGLE_DEG`. A projeção supõe que o
 eixo de rotação fica aproximadamente no centro do robô; offsets grandes exigem
 medir a posição dos sensores e corrigir a geometria.
+
+A compensação do movimento usa a pose EKF mais recente em cada amostra. Os
+pontos ToF para percepção local continuam em uma janela de 6 s. Separadamente,
+a linha central é amostrada ao longo de uma volta e mantida em RAM; o primeiro
+percurso usa o preview local, e o perfil cíclico aprendido fica disponível até
+o próximo reboot. A correção de fechamento distribui o erro de posição da volta
+ao longo dos pontos mapeados. A curvatura é aproximada por diferenças finitas
+em pontos consecutivos após a suavização; não é ajustada uma spline
+interpoladora global.
+
+A malha das rodas usa PID discreto Tustin (integral trapezoidal e derivada
+filtrada) e o feedforward estático do manuscrito, `Dmin + |v|/K_ESC`, com
+parâmetros independentes por roda. O modelo elétrico do motor CC não é simulado
+em tempo real nem há malha de corrente: o TB6612FNG não mede corrente, e a
+referência prática do manuscrito para o firmware é a inversão estática
+identificada por `Dmin` e `K_ESC`.
+
+O mapa completo do percurso é aprendido em uma volta em execução; não é salvo
+na flash. Os pontos ordenados pela odometria recebem uma suavização periódica
+de B-spline cúbica, e a curvatura é aproximada por diferenças finitas.
+
+O manuscrito apresenta a passada retrógrada com um sinal que não corresponde
+à equação de Torricelli. O código usa o limite físico correto,
+`v_i = sqrt(v_(i+1)^2 + 2*a_brake*ds)`, e executa passadas cíclicas para
+respeitar a continuidade entre o fim e o início do circuito. O instante da
+leitura do VL53L0X é aproximado pelo instante em que o firmware obtém o dado
+pronto; a latência de integração do sensor deve ser medida na montagem.
 
 ## Limitações de montagem que precisam ser resolvidas
 
