@@ -1,0 +1,111 @@
+#pragma once
+
+#include "bmi160.h"
+#include "driver/gpio.h"
+
+/* Safety and bring-up */
+#define ROBOT_MOTOR_ENABLE 0
+#define ROBOT_ESTOP_ENABLE 1
+#define ROBOT_ESTOP_ACTIVE_LEVEL 1
+
+/* FreeRTOS rates and core placement */
+#define ROBOT_CONTROL_PERIOD_MS 20
+#define ROBOT_IMU_PERIOD_MS 10
+#define ROBOT_TOF_PERIOD_MS 10
+#define ROBOT_TELEMETRY_PERIOD_MS 200
+#define ROBOT_STEPPER_PERIOD_MS 3
+
+#define ROBOT_CORE_CONTROL 1
+#define ROBOT_CORE_SENSORS 0
+#define ROBOT_PRIORITY_CONTROL 10
+#define ROBOT_PRIORITY_IMU 11
+#define ROBOT_PRIORITY_TOF 8
+#define ROBOT_PRIORITY_STEPPER 7
+#define ROBOT_PRIORITY_TELEMETRY 1
+
+/* Starter pin map only; check against the exact ESP32-S3 board before wiring. */
+#define GPIO_IMU_SDA GPIO_NUM_8
+#define GPIO_IMU_SCL GPIO_NUM_9
+#define GPIO_TOF_SDA GPIO_NUM_17
+#define GPIO_TOF_SCL GPIO_NUM_18
+#define GPIO_TOF_FRONT_XSHUT GPIO_NUM_15
+#define GPIO_TOF_REAR_XSHUT GPIO_NUM_16
+
+#define GPIO_MOTOR_LEFT_PWM GPIO_NUM_4
+#define GPIO_MOTOR_LEFT_IN1 GPIO_NUM_5
+#define GPIO_MOTOR_LEFT_IN2 GPIO_NUM_6
+#define GPIO_MOTOR_RIGHT_PWM GPIO_NUM_7
+#define GPIO_MOTOR_RIGHT_IN1 GPIO_NUM_10
+#define GPIO_MOTOR_RIGHT_IN2 GPIO_NUM_11
+#define GPIO_MOTOR_STBY GPIO_NUM_12
+
+#define GPIO_ENCODER_LEFT_A GPIO_NUM_1
+#define GPIO_ENCODER_LEFT_B GPIO_NUM_2
+#define GPIO_ENCODER_RIGHT_A GPIO_NUM_3
+#define GPIO_ENCODER_RIGHT_B GPIO_NUM_42
+
+#define GPIO_STEPPER_IN1 GPIO_NUM_38
+#define GPIO_STEPPER_IN2 GPIO_NUM_39
+#define GPIO_STEPPER_IN3 GPIO_NUM_40
+#define GPIO_STEPPER_IN4 GPIO_NUM_41
+#define GPIO_ESTOP GPIO_NUM_14
+
+/* Set to BMI160_I2C_ADDRESS_VDD if SDO is connected to VDDIO. */
+#define BMI160_I2C_ADDRESS BMI160_I2C_ADDRESS_GND
+#define TOF_FRONT_I2C_ADDRESS 0x30
+#define TOF_REAR_I2C_ADDRESS 0x29
+
+/* Robot and encoder calibration */
+#define WHEEL_DIAMETER_M 0.043f
+#define WHEEL_BASE_M 0.080f
+#define ENCODER_LINES_PER_MOTOR_REV 32.0f
+#define ENCODER_MOTOR_TO_WHEEL_RATIO 1.0f
+#define ENCODER_COUNTS_PER_LINE_REVOLUTION 4.0f
+#define ENCODER_LEFT_SIGN 1
+#define ENCODER_RIGHT_SIGN 1
+
+/* Wheel-speed controller: tune these values with the robot lifted first. */
+#define ROBOT_MAX_LINEAR_SPEED_MPS 0.12f
+#define ROBOT_INITIAL_LINEAR_SPEED_MPS 0.08f
+#define MOTOR_PWM_FREQUENCY_HZ 20000
+#define MOTOR_PWM_MAX_FRACTION 0.65f
+#define MOTOR_FEEDFORWARD_STATIC 0.15f
+#define MOTOR_FEEDFORWARD_PER_MPS 0.80f
+#define MOTOR_SPEED_KP 2.5f
+#define MOTOR_SPEED_KI 8.0f
+
+/* Differential-drive wall following */
+#define CENTERING_KP_RAD_S_PER_M 2.0f
+#define CENTERING_GYRO_DAMPING_S 0.10f
+#define ROBOT_MAX_ANGULAR_SPEED_RAD_S 1.0f
+#define TOF_SIDE_MIN_ANGLE_DEG 80.0f
+#define TOF_FORWARD_CONE_DEG 30.0f
+#define TOF_SIDE_MAX_AGE_MS 8000
+#define TOF_FORWARD_MAX_AGE_MS 1000
+#define TOF_FILTER_ALPHA 0.35f
+#define TOF_STOP_DISTANCE_M 0.025f
+#define TOF_SLOW_DISTANCE_M 0.12f
+
+/* BMI160 reference values; sign and bias need checking on the assembled robot. */
+#define IMU_GYRO_Z_SIGN 1.0f
+#define IMU_GYRO_Z_BIAS_RAD_S 0.0f
+#define IMU_ACCEL_X_SIGN 1.0f
+#define IMU_ACCEL_Y_SIGN 1.0f
+#define IMU_ACCEL_Z_SIGN 1.0f
+#define IMU_COLLISION_DELTA_M_S2 5.0f
+#define IMU_GRAVITY_M_S2 9.80665f
+
+/* 28BYJ-48 with ULN2003; head must be manually centered at every power-up. */
+#define STEPPER_HALF_STEPS_PER_OUTPUT_REV 4096.0f
+#define STEPPER_SCAN_LIMIT_DEG 80.0f
+#define STEPPER_DIRECTION_SIGN 1
+
+/* Both ToFs are assumed fixed to the same rotating head, facing opposite ways. */
+#define TOF_FRONT_MOUNT_ANGLE_DEG 0.0f
+#define TOF_REAR_MOUNT_ANGLE_DEG 180.0f
+
+/* VL53L0X configuration */
+#define TOF_TIMING_BUDGET_US 20000
+#define TOF_INTER_MEASUREMENT_MS 25
+#define TOF_FILTER_MIN_DISTANCE_M 0.02f
+#define TOF_FILTER_MAX_DISTANCE_M 2.0f

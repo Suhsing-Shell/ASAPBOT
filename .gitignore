@@ -1,0 +1,29 @@
+# Python environments and generated files
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# VS Code user/workspace settings may contain machine-specific paths
+.vscode/
+**/.vscode/
+
+# ESP-IDF generated files
+build/
+**/build/
+managed_components/
+**/managed_components/
+sdkconfig
+sdkconfig.old
+.clangd
+compile_commands.json
+
+# Empty placeholder file from the original workspace
+/firmware
+
+# Do not redistribute vendor and reference PDFs
+datasheety/*.pdf
+
+# OS metadata
+.DS_Store
+Thumbs.db
