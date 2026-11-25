@@ -4,15 +4,15 @@ Firmware inicial de navegação diferencial para dois motores DC com TB6612FNG,
 encoders em quadratura, BMI160 e dois VL53L0X em uma cabeça giratória pelo
 28BYJ-48 com ULN2003. As tarefas usam os dois núcleos do ESP32-S3.
 
-> **Não é firmware pronto para dirigir sem calibração.** A compilação valida o
-> código, não os pinos, a montagem, os sinais dos encoders ou a estabilidade do
+> **Não é firmware pronto para dirigir sem calibração.** A compilação **valida o
+> código**, não os pinos, a montagem, os sinais dos encoders ou a estabilidade do
 > controle no robô físico. Os motores das rodas começam desabilitados.
 
 ## Requisitos e compilação
 
 - ESP-IDF 6.0 ou mais recente (o projeto foi compilado com ESP-IDF 6.1).
 - A extensão Espressif ESP-IDF para VS Code ou o terminal ESP-IDF.
-- Placa ESP32-S3; nenhum hardware precisa estar conectado para compilar.
+- Placa ESP32-S3; nenhum hardware precisa estar conectado para compilar. Isto é, baixando o projeto, editando o código e só assim, rodar o comando de compilação (idf.py build) para ver se não há erros de sintaxe ou bibliotecas faltando, mesmo sem ter o componente em mãos.
 
 No terminal ESP-IDF, a partir desta pasta:
 
@@ -24,7 +24,7 @@ idf.py build
 O Component Manager baixa os componentes BMI160 e VL53L0X na primeira
 configuração. O `.bin` gerado fica em `build/asapbot_firmware.bin`.
 Para gravar, conecte a placa e use `idf.py -p COMx flash monitor`, substituindo
-`COMx` pela porta correta. A gravação é uma ação separada da compilação.
+`COMx` pela porta correta. A **gravação é uma ação separada** da compilação.
 
 ## Funcionamento
 
@@ -64,14 +64,14 @@ Para gravar, conecte a placa e use `idf.py -p COMx flash monitor`, substituindo
 | Telemetria | 5 Hz | 0 |
 
 O mapa de tarefas é um ponto de partida. A utilização de dois núcleos, por si
-só, não comprova desempenho em tempo real: medir atrasos, pilhas e atualização
+só, não comprova desempenho em tempo real. É preciso medir atrasos, pilhas e atualização
 dos sensores na placa antes de liberar o movimento.
 
 ## Valores de referência
 
 Concentre os ajustes de montagem e calibração em
 [`main/robot_config.h`](main/robot_config.h). Não é necessário alterar a lógica
-para calibrar os valores abaixo.
+para calibrar os valores abaixo. Visto que, toda a matemática foi pensada com o intuito de que precisa somente ajustar os valores.
 
 | Grupo | Referências para ajustar |
 | --- | --- |
@@ -110,7 +110,7 @@ interpoladora global.
 A malha das rodas usa PID discreto Tustin (integral trapezoidal e derivada
 filtrada) e o feedforward estático do manuscrito, `Dmin + |v|/K_ESC`, com
 parâmetros independentes por roda. O modelo elétrico do motor CC não é simulado
-em tempo real nem há malha de corrente: o TB6612FNG não mede corrente, e a
+em tempo real nem há malha de corrente, o TB6612FNG não mede corrente, e a
 referência prática do manuscrito para o firmware é a inversão estática
 identificada por `Dmin` e `K_ESC`.
 
@@ -129,8 +129,8 @@ pronto; a latência de integração do sensor deve ser medida na montagem.
 
 - Os GPIOs são provisórios. Confirme cada pino no modelo exato da placa
   ESP32-S3; alguns módulos reservam pinos para flash, PSRAM, USB ou periféricos.
-- **Os pinos da cabeça não têm encoder nem chave de fim de curso.** O zero do
-  scanner é assumido: desligue a alimentação, posicione a cabeça no centro
+- **Os pinos da cabeça não têm encoder nem chave de fim de curso até o momento.** O zero do
+  scanner é assumido, desligue a alimentação, posicione a cabeça no centro
   mecânico antes de cada partida e confirme que o limite configurado não
   força o mecanismo contra uma parede/cabo. Sem referência física de posição,
   passos perdidos não são detectados e o ângulo estimado pode divergir.
@@ -142,11 +142,11 @@ pronto; a latência de integração do sensor deve ser medida na montagem.
 - O botão de emergência é previsto como contato normalmente fechado entre
   `GPIO_ESTOP` e GND: fechado = operação permitida; aberto = motores parados.
   Instale e teste o botão antes de habilitar o TB6612.
-- Os dois VL53L0X iniciam em `0x29`; confirme que as placas expõem XSHUT e que
+- Os dois VL53L0X iniciam em `0x29` e `0x30`, respectivamente; confirme que as placas expõem XSHUT e que
   cada linha está conectada ao GPIO indicado. Use pull-ups I2C externos
   apropriados.
 - Calibre o bias do gyro com o robô parado, confirme o sentido dos motores e
-  dos encoders e ajuste os ganhos do PI em bancada, com as rodas suspensas.
+  dos encoders e ajuste os ganhos do PI em bancada com as rodas suspensas.
 
 ## Sequência segura para colocar em movimento
 
@@ -157,18 +157,9 @@ pronto; a latência de integração do sensor deve ser medida na montagem.
 3. Confirme o log serial, endereços/leitura dos sensores, orientação da IMU,
    contagem e sentido dos encoders, varredura e limites mecânicos da cabeça.
 4. Teste o botão de emergência; depois calibre velocidades e PI com potência
-   limitada e supervisão.
+   limitada e supervisão. *ATENÇÃO:* Essa é a parte mais complicada e que exige um pouco de atenção
 5. Somente quando a fiação, paradas, mecânica e calibrações estiverem validadas,
    altere `ROBOT_MOTOR_ENABLE` para `1`, recompile e faça testes controlados.
 
 Não existe uma compilação ou um único conjunto de valores que substitua esses
-testes. O controle atual é um ponto de partida para seguir paredes em pista
-fechada, não um planejador de rota nem uma garantia contra colisões.
-
-## Publicar no GitHub
-
-O diretório `build/`, `managed_components/` e o `sdkconfig` local são gerados
-pela ferramenta e ficam fora do versionamento. O manifesto, o lockfile, os
-defaults e o código-fonte devem ser versionados. Crie o repositório remoto na
-conta desejada e adicione seu endereço como `origin`; não inclua tokens ou
-senhas no repositório.
+testes. O controle atual é um ponto de partida.
