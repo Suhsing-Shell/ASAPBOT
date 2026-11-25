@@ -1,16 +1,16 @@
 # ASAPBOT
 
-Projeto do robô diferencial de pista fechada: simulação em Python e firmware
+Projeto do robô diferencial de pista fechada: Simulação em Python e firmware
 para ESP32-S3 com ESP-IDF.
 
 ## Conteúdo
 
-- `teste3.py`: simulação principal do robô, controle, EKF, sensores ToF e
+- `teste3.py`: Simulação principal do robô, controle, EKF, sensores ToF e
   visualizações.
-- `teste1.py`, `teste2.py`, `teste4.py`: versões/protótipos anteriores da
-  simulação.
-- `firmware_espidf/`: projeto ESP-IDF para BMI160, dois VL53L0X, TB6612FNG,
-  encoders das rodas e scanner 28BYJ-48/ULN2003. Veja o
+- `teste1.py`, `teste2.py`, `teste4.py`: Versões/protótipos anteriores da
+  simulação e que podem ser alterados no decorrer do tempo.
+- `firmware_espidf/`: Projeto ESP-IDF para BMI160, dois VL53L0X, TB6612FNG,
+  encoders das rodas e scanner 28BYJ-48/ULN2003. Ademais, havendo a possibilidade de acrescentar mais componentes para calibração. Veja o
   [guia do firmware](firmware_espidf/README.md).
 - `datasheety/`: PDFs de referência locais; não são incluídos no Git.
 
@@ -49,5 +49,4 @@ Os datasheets devem ser obtidos diretamente de seus fabricantes:
 - [TB6612FNG — Toshiba](https://toshiba.semicon-storage.com/ap-en/semiconductor/product/motor-driver-ics/brushed-dc-motor-driver-ics/detail.TB6612FNG.html)
 
 Os arquivos em `datasheety/` são ignorados para evitar redistribuir PDFs de
-terceiros. O documento `LULATRON_2000.pdf` também pode ser mantido localmente
-ou compartilhado separadamente conforme a licença/autoria aplicável.
+terceiros.
