@@ -1,0 +1,47 @@
+Legenda: Pino da ESP32 - Função
+
+Ponte H:
+Roda 1:
+1 - PWMA
+2 - AIN1
+42 - AIN2
+
+Roda 2:
+48 - PWMB
+47 - BIN1
+21 - BIN2
+
+BMI160 - Acelerômetro/Giroscópio:
+Endereço I2C: 0x69
+16 - Interrupt 1
+17 - Interrupt 2
+9 - SCL
+10 - SDA
+
+VL53L0X - Sensores ToF:
+Sensor 1:
+9 - SCL
+10 - SDA
+11 - GPIO1
+
+Sensor 2:
+12 - SCL
+13 - SDA
+14 - GPIO1
+
+
+Encoders das rodas:
+Roda 1:
+4 - Canal A
+5 - Canal B
+
+Roda 2:
+6 - Canal A
+7 - Canal B
+
+Servo-motor:
+15 - PWM
+
+Encoder do Servo:
+40 - Canal A
+39 - Canal B

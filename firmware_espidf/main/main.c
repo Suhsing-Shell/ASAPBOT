@@ -1,6 +1,7 @@
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "bmi160.h"
@@ -25,22 +26,73 @@
 #define PI_F 3.14159265358979323846f
 #define RAD_PER_DEG (PI_F / 180.0f)
 #define MAX_MOTOR_DUTY 8191U
-#define ENCODER_COUNT 2U
+#define MAX_SERVO_DUTY \
+    ((1U << HEAD_SERVO_PWM_RESOLUTION) - 1U)
+#define ENCODER_COUNT 3U
 
 typedef enum {
     WHEEL_LEFT = 0,
     WHEEL_RIGHT = 1,
 } wheel_id_t;
 
+typedef enum {
+    ENCODER_LEFT = 0,
+    ENCODER_RIGHT = 1,
+    ENCODER_HEAD = 2,
+} encoder_id_t;
+
+typedef enum {
+    ROBOT_STATE_INITIALIZING = 0,
+    ROBOT_STATE_SELF_TEST,
+    ROBOT_STATE_IMU_BIAS,
+    ROBOT_STATE_HEAD_REFERENCE,
+    ROBOT_STATE_INITIAL_SCAN,
+    ROBOT_STATE_WAITING_FOR_SENSORS,
+    ROBOT_STATE_START_RAMP,
+    ROBOT_STATE_ADVANCING,
+    ROBOT_STATE_TURNING,
+    ROBOT_STATE_CORNER_SCAN,
+    ROBOT_STATE_CORNER_VALIDATE,
+    ROBOT_STATE_REDUCING,
+    ROBOT_STATE_DEGRADED,
+    ROBOT_STATE_OBSTACLE_STOP,
+    ROBOT_STATE_EMERGENCY,
+    ROBOT_STATE_FAULT,
+} robot_state_t;
+
+typedef enum {
+    CORNER_PHASE_FOLLOWING = 0,
+    CORNER_PHASE_SCANNING,
+    CORNER_PHASE_TURNING,
+    CORNER_PHASE_REACQUIRING,
+    CORNER_PHASE_BLOCKED,
+} corner_phase_t;
+
+typedef struct {
+    bool complete;
+    bool valid;
+    float left_clearance_m;
+    float right_clearance_m;
+} corner_scan_result_t;
+
 typedef struct {
     int64_t timestamp_us;
+    float gyro_x_rad_s;
+    float gyro_y_rad_s;
     float gyro_z_rad_s;
     float accel_x_m_s2;
     float accel_y_m_s2;
     float accel_z_m_s2;
+    float roll_deg;
+    float pitch_deg;
     bool valid;
     bool impact;
 } imu_sample_t;
+
+typedef struct {
+    float gyro_bias_rad_s[3];
+    float accel_mean_m_s2[3];
+} imu_calibration_t;
 
 typedef struct {
     int64_t left_timestamp_us;
@@ -49,6 +101,8 @@ typedef struct {
     float left_clearance_m;
     float right_clearance_m;
     float forward_range_m;
+    float corner_scan_clearance_m[2];
+    int64_t corner_scan_timestamp_us[2];
     float head_angle_rad;
     float wall_range_m[2];
     float wall_beam_angle_rad[2];
@@ -64,6 +118,9 @@ typedef struct {
     bool forward_valid;
     bool navigation_valid;
     bool fault;
+    bool degraded;
+    bool front_sensor_fault;
+    bool rear_sensor_fault;
 } sensor_state_t;
 
 typedef struct {
@@ -77,28 +134,27 @@ typedef struct {
     int sign;
 } encoder_config_t;
 
+typedef struct {
+    int64_t last_pulse_us;
+    float filtered_speed_m_s;
+} wheel_speed_estimator_t;
+
 static const encoder_config_t s_encoder_config[ENCODER_COUNT] = {
-    [WHEEL_LEFT] = {
+    [ENCODER_LEFT] = {
         .pin_a = GPIO_ENCODER_LEFT_A,
         .pin_b = GPIO_ENCODER_LEFT_B,
         .sign = ENCODER_LEFT_SIGN,
     },
-    [WHEEL_RIGHT] = {
+    [ENCODER_RIGHT] = {
         .pin_a = GPIO_ENCODER_RIGHT_A,
         .pin_b = GPIO_ENCODER_RIGHT_B,
         .sign = ENCODER_RIGHT_SIGN,
     },
-};
-
-static const gpio_num_t s_stepper_pins[4] = {
-    GPIO_STEPPER_IN1,
-    GPIO_STEPPER_IN2,
-    GPIO_STEPPER_IN3,
-    GPIO_STEPPER_IN4,
-};
-
-static const uint8_t s_half_step_sequence[8] = {
-    0x1, 0x3, 0x2, 0x6, 0x4, 0xC, 0x8, 0x9,
+    [ENCODER_HEAD] = {
+        .pin_a = GPIO_HEAD_ENCODER_A,
+        .pin_b = GPIO_HEAD_ENCODER_B,
+        .sign = HEAD_ENCODER_SIGN,
+    },
 };
 
 static const int8_t s_quadrature_delta[16] = {
@@ -109,7 +165,8 @@ static const int8_t s_quadrature_delta[16] = {
 };
 
 static bmi160_t s_imu;
-static i2c_master_bus_handle_t s_tof_bus;
+static i2c_master_bus_handle_t s_tof_front_bus;
+static i2c_master_bus_handle_t s_tof_rear_bus;
 static vl53l0x_handle_t s_tof_front;
 static vl53l0x_handle_t s_tof_rear;
 static QueueHandle_t s_imu_queue;
@@ -118,8 +175,10 @@ static portMUX_TYPE s_encoder_mux = portMUX_INITIALIZER_UNLOCKED;
 static portMUX_TYPE s_pose_mux = portMUX_INITIALIZER_UNLOCKED;
 static volatile int64_t s_encoder_count[ENCODER_COUNT];
 static volatile uint8_t s_encoder_state[ENCODER_COUNT];
-static volatile int32_t s_stepper_position_steps;
-static volatile bool s_stepper_fault;
+static volatile bool s_head_fault;
+static volatile bool s_initial_scan_complete;
+static volatile float s_current_linear_speed_m_s;
+static volatile float s_commanded_angular_speed_rad_s;
 static nav_pose_t s_pose;
 static nav_track_t s_track;
 static scan_point_entry_t s_scan_points[TOF_SCAN_POINT_CAPACITY];
@@ -128,8 +187,27 @@ static nav_point_t s_right_fit_points[TOF_SCAN_POINT_CAPACITY];
 static size_t s_scan_point_count;
 static size_t s_scan_write_index;
 static bool s_motor_stop_error_reported;
+static bool s_tof_front_ready;
+static bool s_tof_rear_ready;
+static bool s_tof_front_startup_valid;
+static bool s_tof_rear_startup_valid;
+static float s_startup_front_median_m = NAN;
+static bool s_startup_front_obstacle;
+static imu_calibration_t s_imu_calibration;
+static portMUX_TYPE s_robot_state_mux = portMUX_INITIALIZER_UNLOCKED;
+static portMUX_TYPE s_corner_mux = portMUX_INITIALIZER_UNLOCKED;
+static robot_state_t s_robot_state = ROBOT_STATE_INITIALIZING;
+static bool s_corner_scan_requested;
+static bool s_corner_scan_complete;
+static bool s_corner_scan_valid;
+static float s_corner_left_clearance_m = NAN;
+static float s_corner_right_clearance_m = NAN;
+static bool s_head_hold_center;
+static bool s_scan_reset_requested;
+static bool s_scan_reset_acknowledged;
 static const ledc_channel_t s_left_motor_channel = LEDC_CHANNEL_0;
 static const ledc_channel_t s_right_motor_channel = LEDC_CHANNEL_1;
+static const ledc_channel_t s_head_servo_channel = LEDC_CHANNEL_2;
 static const wheel_controller_config_t s_wheel_controller_config[2] = {
     [WHEEL_LEFT] = {
         .kp = MOTOR_LEFT_SPEED_KP,
@@ -149,18 +227,196 @@ static const wheel_controller_config_t s_wheel_controller_config[2] = {
     },
 };
 
-static int32_t stepper_scan_limit_steps(void)
+static const char *robot_state_name(robot_state_t state)
 {
-    const float steps = STEPPER_SCAN_LIMIT_DEG
-        * STEPPER_HALF_STEPS_PER_OUTPUT_REV / 360.0f;
-    return (int32_t)lroundf(steps);
+    switch (state) {
+    case ROBOT_STATE_INITIALIZING:
+        return "INICIALIZANDO";
+    case ROBOT_STATE_SELF_TEST:
+        return "AUTOTESTE";
+    case ROBOT_STATE_IMU_BIAS:
+        return "BIAS_IMU";
+    case ROBOT_STATE_HEAD_REFERENCE:
+        return "REFERENCIA_CABECA";
+    case ROBOT_STATE_INITIAL_SCAN:
+        return "VARREDURA_INICIAL";
+    case ROBOT_STATE_WAITING_FOR_SENSORS:
+        return "AGUARDANDO_SENSORES";
+    case ROBOT_STATE_START_RAMP:
+        return "PARTIDA_COM_RAMPA";
+    case ROBOT_STATE_ADVANCING:
+        return "AVANCANDO";
+    case ROBOT_STATE_TURNING:
+        return "CURVANDO";
+    case ROBOT_STATE_CORNER_SCAN:
+        return "VARREDURA_CURVA";
+    case ROBOT_STATE_CORNER_VALIDATE:
+        return "VALIDANDO_CURVA";
+    case ROBOT_STATE_REDUCING:
+        return "REDUZINDO";
+    case ROBOT_STATE_DEGRADED:
+        return "MODO_DEGRADADO";
+    case ROBOT_STATE_OBSTACLE_STOP:
+        return "OBSTACULO_PARADA";
+    case ROBOT_STATE_EMERGENCY:
+        return "EMERGENCIA";
+    case ROBOT_STATE_FAULT:
+        return "FALHA";
+    default:
+        return "ESTADO_DESCONHECIDO";
+    }
+}
+
+static void robot_state_set(robot_state_t state)
+{
+    robot_state_t previous_state;
+    portENTER_CRITICAL(&s_robot_state_mux);
+    previous_state = s_robot_state;
+    s_robot_state = state;
+    portEXIT_CRITICAL(&s_robot_state_mux);
+
+    if (previous_state != state) {
+        ESP_LOGI(TAG, "STATE: %s -> %s",
+                 robot_state_name(previous_state), robot_state_name(state));
+    }
+}
+
+static robot_state_t robot_state_snapshot(void)
+{
+    robot_state_t state;
+    portENTER_CRITICAL(&s_robot_state_mux);
+    state = s_robot_state;
+    portEXIT_CRITICAL(&s_robot_state_mux);
+    return state;
+}
+
+static void corner_scan_request(void)
+{
+    portENTER_CRITICAL(&s_corner_mux);
+    s_corner_scan_requested = true;
+    s_corner_scan_complete = false;
+    s_corner_scan_valid = false;
+    s_head_hold_center = false;
+    portEXIT_CRITICAL(&s_corner_mux);
+}
+
+static bool corner_scan_take_request(void)
+{
+    bool requested;
+    portENTER_CRITICAL(&s_corner_mux);
+    requested = s_corner_scan_requested;
+    s_corner_scan_requested = false;
+    portEXIT_CRITICAL(&s_corner_mux);
+    return requested;
+}
+
+static void corner_scan_publish(bool valid, float left_clearance_m,
+                                float right_clearance_m)
+{
+    portENTER_CRITICAL(&s_corner_mux);
+    s_corner_scan_valid = valid;
+    s_corner_left_clearance_m = left_clearance_m;
+    s_corner_right_clearance_m = right_clearance_m;
+    s_corner_scan_complete = true;
+    s_head_hold_center = true;
+    portEXIT_CRITICAL(&s_corner_mux);
+}
+
+static corner_scan_result_t corner_scan_snapshot(void)
+{
+    corner_scan_result_t result;
+    portENTER_CRITICAL(&s_corner_mux);
+    result.complete = s_corner_scan_complete;
+    result.valid = s_corner_scan_valid;
+    result.left_clearance_m = s_corner_left_clearance_m;
+    result.right_clearance_m = s_corner_right_clearance_m;
+    portEXIT_CRITICAL(&s_corner_mux);
+    return result;
+}
+
+static bool head_hold_center_snapshot(void)
+{
+    bool hold_center;
+    portENTER_CRITICAL(&s_corner_mux);
+    hold_center = s_head_hold_center;
+    portEXIT_CRITICAL(&s_corner_mux);
+    return hold_center;
+}
+
+static void head_hold_center_set(bool hold_center)
+{
+    portENTER_CRITICAL(&s_corner_mux);
+    s_head_hold_center = hold_center;
+    portEXIT_CRITICAL(&s_corner_mux);
+}
+
+static void scan_point_reset_request(void)
+{
+    portENTER_CRITICAL(&s_corner_mux);
+    s_scan_reset_requested = true;
+    s_scan_reset_acknowledged = false;
+    portEXIT_CRITICAL(&s_corner_mux);
+}
+
+static bool scan_point_reset_take_request(void)
+{
+    bool requested;
+    portENTER_CRITICAL(&s_corner_mux);
+    requested = s_scan_reset_requested;
+    s_scan_reset_requested = false;
+    portEXIT_CRITICAL(&s_corner_mux);
+    return requested;
+}
+
+static void scan_point_reset_acknowledge(void)
+{
+    portENTER_CRITICAL(&s_corner_mux);
+    s_scan_reset_acknowledged = true;
+    portEXIT_CRITICAL(&s_corner_mux);
+}
+
+static bool scan_point_reset_was_acknowledged(void)
+{
+    bool acknowledged;
+    portENTER_CRITICAL(&s_corner_mux);
+    acknowledged = s_scan_reset_acknowledged;
+    portEXIT_CRITICAL(&s_corner_mux);
+    return acknowledged;
+}
+
+static int corner_select_turn_direction(
+    const corner_scan_result_t *scan)
+{
+    if (scan == NULL || !scan->complete || !scan->valid
+        || !isfinite(scan->left_clearance_m)
+        || !isfinite(scan->right_clearance_m)) {
+        return 0;
+    }
+
+    const float minimum_opening_m = fmaxf(
+        CORNER_TURN_OPENING_MIN_M, ROBOT_BODY_WIDTH_M + 0.05f
+    );
+    const bool left_open =
+        scan->left_clearance_m >= minimum_opening_m;
+    const bool right_open =
+        scan->right_clearance_m >= minimum_opening_m;
+    if (left_open && !right_open) {
+        return 1;
+    }
+    if (right_open && !left_open) {
+        return -1;
+    }
+    if (left_open && right_open) {
+        return scan->left_clearance_m > scan->right_clearance_m ? 1 : -1;
+    }
+    return 0;
 }
 
 static float encoder_counts_per_wheel_revolution(void)
 {
     return ENCODER_LINES_PER_MOTOR_REV
         * ENCODER_COUNTS_PER_LINE_REVOLUTION
-        * ENCODER_MOTOR_TO_WHEEL_RATIO;
+        / ENCODER_WHEEL_REV_PER_MOTOR_REV;
 }
 
 static nav_pose_t pose_snapshot(void)
@@ -334,9 +590,31 @@ static void fit_scan_walls(sensor_state_t *state, const nav_pose_t *pose,
     state->scan_point_count = s_scan_point_count;
 }
 
+static esp_err_t motor_standby(bool enabled)
+{
+#if ROBOT_TB6612_STBY_GPIO_CONTROL
+    return gpio_set_level(GPIO_MOTOR_STBY, enabled ? 1 : 0);
+#else
+    (void)enabled;
+    return ESP_OK;
+#endif
+}
+
 static void motor_stop(void)
 {
     bool failed = false;
+    const gpio_num_t direction_pins[] = {
+        GPIO_MOTOR_LEFT_IN1,
+        GPIO_MOTOR_LEFT_IN2,
+        GPIO_MOTOR_RIGHT_IN1,
+        GPIO_MOTOR_RIGHT_IN2,
+    };
+    s_current_linear_speed_m_s = 0.0f;
+    for (size_t i = 0; i < sizeof(direction_pins) / sizeof(direction_pins[0]); ++i) {
+        if (gpio_set_level(direction_pins[i], 0) != ESP_OK) {
+            failed = true;
+        }
+    }
     if (ledc_set_duty(LEDC_LOW_SPEED_MODE, s_left_motor_channel, 0) != ESP_OK) {
         failed = true;
     }
@@ -349,7 +627,7 @@ static void motor_stop(void)
     if (ledc_update_duty(LEDC_LOW_SPEED_MODE, s_right_motor_channel) != ESP_OK) {
         failed = true;
     }
-    if (gpio_set_level(GPIO_MOTOR_STBY, 0) != ESP_OK) {
+    if (motor_standby(false) != ESP_OK) {
         failed = true;
     }
 
@@ -419,8 +697,7 @@ static esp_err_t set_motor_output(wheel_id_t wheel, float target_m_s,
 static esp_err_t motor_init(void)
 {
     const gpio_config_t output_config = {
-        .pin_bit_mask = (1ULL << GPIO_MOTOR_STBY)
-            | (1ULL << GPIO_MOTOR_LEFT_IN1)
+        .pin_bit_mask = (1ULL << GPIO_MOTOR_LEFT_IN1)
             | (1ULL << GPIO_MOTOR_LEFT_IN2)
             | (1ULL << GPIO_MOTOR_RIGHT_IN1)
             | (1ULL << GPIO_MOTOR_RIGHT_IN2),
@@ -430,7 +707,7 @@ static esp_err_t motor_init(void)
         .intr_type = GPIO_INTR_DISABLE,
     };
     ESP_RETURN_ON_ERROR(gpio_config(&output_config), TAG, "motor GPIO");
-    ESP_RETURN_ON_ERROR(gpio_set_level(GPIO_MOTOR_STBY, 0), TAG, "TB6612 standby");
+    ESP_RETURN_ON_ERROR(motor_standby(false), TAG, "TB6612 standby");
 
     const ledc_timer_config_t motor_timer = {
         .speed_mode = LEDC_LOW_SPEED_MODE,
@@ -469,25 +746,57 @@ static esp_err_t motor_init(void)
     return ESP_OK;
 }
 
-static esp_err_t stepper_init(void)
+static esp_err_t head_servo_set_angle(float angle_deg)
 {
-    uint64_t pin_mask = 0;
-    for (size_t i = 0; i < 4; ++i) {
-        pin_mask |= 1ULL << s_stepper_pins[i];
+    if (!isfinite(angle_deg)
+        || fabsf(angle_deg) > HEAD_SERVO_SCAN_LIMIT_DEG) {
+        return ESP_ERR_INVALID_ARG;
     }
 
-    const gpio_config_t output_config = {
-        .pin_bit_mask = pin_mask,
-        .mode = GPIO_MODE_OUTPUT,
-        .pull_up_en = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
-    };
-    ESP_RETURN_ON_ERROR(gpio_config(&output_config), TAG, "stepper GPIO");
-    for (size_t i = 0; i < 4; ++i) {
-        ESP_RETURN_ON_ERROR(gpio_set_level(s_stepper_pins[i], 0), TAG, "stepper coil");
+    const float microseconds_per_degree = HEAD_SERVO_PULSE_RANGE_US
+        / HEAD_SERVO_DEGREES_PER_REV;
+    const float pulse_us = HEAD_SERVO_CENTER_PULSE_US
+        + angle_deg * microseconds_per_degree;
+    if (pulse_us < HEAD_SERVO_MIN_PULSE_US
+        || pulse_us > HEAD_SERVO_MAX_PULSE_US) {
+        return ESP_ERR_INVALID_ARG;
     }
-    return ESP_OK;
+
+    const uint32_t duty = (uint32_t)lroundf(
+        pulse_us * HEAD_SERVO_PWM_FREQUENCY_HZ * (MAX_SERVO_DUTY + 1U)
+            / 1000000.0f
+    );
+    ESP_RETURN_ON_ERROR(
+        ledc_set_duty(LEDC_LOW_SPEED_MODE, s_head_servo_channel, duty),
+        TAG, "head servo PWM"
+    );
+    return ledc_update_duty(LEDC_LOW_SPEED_MODE, s_head_servo_channel);
+}
+
+static esp_err_t head_servo_init(void)
+{
+    const ledc_timer_config_t timer = {
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .duty_resolution = HEAD_SERVO_PWM_RESOLUTION,
+        .timer_num = LEDC_TIMER_1,
+        .freq_hz = HEAD_SERVO_PWM_FREQUENCY_HZ,
+        .clk_cfg = LEDC_AUTO_CLK,
+    };
+    ESP_RETURN_ON_ERROR(ledc_timer_config(&timer), TAG, "head servo timer");
+
+    const ledc_channel_config_t channel = {
+        .gpio_num = GPIO_HEAD_SERVO_PWM,
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .channel = s_head_servo_channel,
+        .intr_type = LEDC_INTR_DISABLE,
+        .timer_sel = LEDC_TIMER_1,
+        .duty = 0,
+        .hpoint = 0,
+    };
+    ESP_RETURN_ON_ERROR(
+        ledc_channel_config(&channel), TAG, "head servo channel"
+    );
+    return head_servo_set_angle(0.0f);
 }
 
 static esp_err_t emergency_stop_init(void)
@@ -517,18 +826,18 @@ static bool emergency_stop_active(void)
 
 static void encoder_gpio_isr(void *arg)
 {
-    const wheel_id_t wheel = (wheel_id_t)(uintptr_t)arg;
-    const encoder_config_t *config = &s_encoder_config[wheel];
+    const encoder_id_t encoder = (encoder_id_t)(uintptr_t)arg;
+    const encoder_config_t *config = &s_encoder_config[encoder];
     const uint8_t new_state = (uint8_t)(
         (gpio_get_level(config->pin_a) << 1)
         | gpio_get_level(config->pin_b)
     );
 
     portENTER_CRITICAL_ISR(&s_encoder_mux);
-    const uint8_t old_state = s_encoder_state[wheel];
+    const uint8_t old_state = s_encoder_state[encoder];
     const uint8_t transition = (uint8_t)((old_state << 2) | new_state);
-    s_encoder_state[wheel] = new_state;
-    s_encoder_count[wheel] += s_quadrature_delta[transition] * config->sign;
+    s_encoder_state[encoder] = new_state;
+    s_encoder_count[encoder] += s_quadrature_delta[transition] * config->sign;
     portEXIT_CRITICAL_ISR(&s_encoder_mux);
 }
 
@@ -537,7 +846,9 @@ static esp_err_t encoders_init(void)
     const uint64_t pin_mask = (1ULL << GPIO_ENCODER_LEFT_A)
         | (1ULL << GPIO_ENCODER_LEFT_B)
         | (1ULL << GPIO_ENCODER_RIGHT_A)
-        | (1ULL << GPIO_ENCODER_RIGHT_B);
+        | (1ULL << GPIO_ENCODER_RIGHT_B)
+        | (1ULL << GPIO_HEAD_ENCODER_A)
+        | (1ULL << GPIO_HEAD_ENCODER_B);
     const gpio_config_t input_config = {
         .pin_bit_mask = pin_mask,
         .mode = GPIO_MODE_INPUT,
@@ -548,6 +859,12 @@ static esp_err_t encoders_init(void)
     ESP_RETURN_ON_ERROR(gpio_config(&input_config), TAG, "encoder GPIO");
     ESP_RETURN_ON_ERROR(gpio_install_isr_service(0),
                         TAG, "encoder ISR service");
+
+    portENTER_CRITICAL(&s_encoder_mux);
+    for (size_t i = 0; i < ENCODER_COUNT; ++i) {
+        s_encoder_count[i] = 0;
+    }
+    portEXIT_CRITICAL(&s_encoder_mux);
 
     for (size_t i = 0; i < ENCODER_COUNT; ++i) {
         s_encoder_state[i] = (uint8_t)(
@@ -574,58 +891,233 @@ static esp_err_t encoders_init(void)
     return ESP_OK;
 }
 
-static int64_t encoder_snapshot(wheel_id_t wheel)
+static int64_t encoder_snapshot(encoder_id_t encoder)
 {
     int64_t count;
     portENTER_CRITICAL(&s_encoder_mux);
-    count = s_encoder_count[wheel];
+    count = s_encoder_count[encoder];
     portEXIT_CRITICAL(&s_encoder_mux);
     return count;
 }
 
-static esp_err_t stepper_write_phase(uint8_t phase)
+static float head_angle_rad(void)
 {
-    for (size_t i = 0; i < 4; ++i) {
-        const esp_err_t err = gpio_set_level(
-            s_stepper_pins[i], (phase >> i) & 1U
-        );
-        if (err != ESP_OK) {
-            return err;
-        }
-    }
-    return ESP_OK;
+    const float counts_per_revolution = HEAD_ENCODER_LINES_PER_OUTPUT_REV
+        * HEAD_ENCODER_COUNTS_PER_LINE_REVOLUTION;
+    return (float)encoder_snapshot(ENCODER_HEAD)
+        * (2.0f * PI_F / counts_per_revolution);
 }
 
-static void stepper_task(void *arg)
+static bool head_move_to_angle(float target_deg)
+{
+    if (head_servo_set_angle(target_deg) != ESP_OK) {
+        return false;
+    }
+
+    const int64_t deadline_us = esp_timer_get_time()
+        + (int64_t)HEAD_SERVO_MOVE_TIMEOUT_MS * 1000;
+    while (esp_timer_get_time() < deadline_us) {
+        const float actual_deg = head_angle_rad() / RAD_PER_DEG;
+        if (fabsf(actual_deg - target_deg)
+            <= HEAD_ENCODER_ERROR_TOLERANCE_DEG) {
+            vTaskDelay(pdMS_TO_TICKS(HEAD_SERVO_SETTLE_MS));
+            return true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    return false;
+}
+
+static bool corner_collect_sector_median(size_t side, float *median_m)
+{
+    if (side >= 2 || median_m == NULL) {
+        return false;
+    }
+
+    sensor_state_t baseline = {0};
+    if (xQueuePeek(s_sensor_queue, &baseline, 0) != pdTRUE) {
+        return false;
+    }
+
+    float samples[CORNER_SCAN_SAMPLES];
+    size_t sample_count = 0;
+    int64_t previous_timestamp = baseline.corner_scan_timestamp_us[side];
+    const int64_t deadline_us = esp_timer_get_time()
+        + (int64_t)CORNER_SCAN_TIMEOUT_MS * 1000;
+
+    while (sample_count < CORNER_SCAN_SAMPLES
+           && esp_timer_get_time() < deadline_us) {
+        sensor_state_t sensors = {0};
+        if (xQueuePeek(s_sensor_queue, &sensors, 0) == pdTRUE) {
+            if (sensors.corner_scan_timestamp_us[side] > previous_timestamp
+                && isfinite(sensors.corner_scan_clearance_m[side])) {
+                previous_timestamp =
+                    sensors.corner_scan_timestamp_us[side];
+                samples[sample_count++] =
+                    sensors.corner_scan_clearance_m[side];
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+
+    if (sample_count < CORNER_SCAN_SAMPLES) {
+        return false;
+    }
+
+    for (size_t i = 1; i < CORNER_SCAN_SAMPLES; ++i) {
+        const float value = samples[i];
+        size_t j = i;
+        while (j > 0 && samples[j - 1] > value) {
+            samples[j] = samples[j - 1];
+            --j;
+        }
+        samples[j] = value;
+    }
+    *median_m = samples[CORNER_SCAN_SAMPLES / 2];
+    return true;
+}
+
+static void head_perform_corner_scan(void)
+{
+    float right_clearance = NAN;
+    float left_clearance = NAN;
+    bool scan_valid = head_move_to_angle(-HEAD_SERVO_SCAN_LIMIT_DEG)
+        && corner_collect_sector_median(1U, &right_clearance)
+        && head_move_to_angle(HEAD_SERVO_SCAN_LIMIT_DEG)
+        && corner_collect_sector_median(0U, &left_clearance);
+
+    if (!head_move_to_angle(0.0f)) {
+        ESP_LOGE(TAG, "Head failed to return to center after corner scan");
+        s_head_fault = true;
+        (void)ledc_set_duty(LEDC_LOW_SPEED_MODE, s_head_servo_channel, 0);
+        (void)ledc_update_duty(LEDC_LOW_SPEED_MODE, s_head_servo_channel);
+        motor_stop();
+        corner_scan_publish(false, NAN, NAN);
+        return;
+    }
+
+    ESP_LOGI(TAG,
+             "Corner scan medians: left=%.3f m right=%.3f m valid=%d",
+             left_clearance, right_clearance, scan_valid);
+    corner_scan_publish(scan_valid, left_clearance, right_clearance);
+}
+
+static void head_servo_task(void *arg)
 {
     (void)arg;
-    const int32_t scan_limit = stepper_scan_limit_steps();
-    int direction = 1;
-    int phase = 0;
+    const float initial_scan[] = {
+        0.0f,
+        -HEAD_SERVO_INITIAL_SCAN_DEG,
+        0.0f,
+        HEAD_SERVO_INITIAL_SCAN_DEG,
+        0.0f,
+    };
 
-    ESP_LOGW(TAG,
-             "Sensor head starts at software zero; center the head before power-up");
+    robot_state_set(ROBOT_STATE_INITIAL_SCAN);
+    ESP_LOGI(TAG, "Scanning from the manually centered startup reference");
+    for (size_t i = 0; i < sizeof(initial_scan) / sizeof(initial_scan[0]); ++i) {
+        if (!head_move_to_angle(initial_scan[i])) {
+            ESP_LOGE(TAG, "Servo head failed initial encoder position check");
+            s_head_fault = true;
+            (void)ledc_set_duty(
+                LEDC_LOW_SPEED_MODE, s_head_servo_channel, 0
+            );
+            (void)ledc_update_duty(
+                LEDC_LOW_SPEED_MODE, s_head_servo_channel
+            );
+            robot_state_set(ROBOT_STATE_FAULT);
+            motor_stop();
+            return;
+        }
+    }
+    s_initial_scan_complete = true;
+    ESP_LOGI(TAG, "Initial head scan complete");
 
+    uint32_t cruise_cycles = 0;
     for (;;) {
-        const int32_t position = s_stepper_position_steps;
-        if (position >= scan_limit) {
-            direction = -1;
-        } else if (position <= -scan_limit) {
-            direction = 1;
+        if (corner_scan_take_request()) {
+            head_perform_corner_scan();
+            continue;
+        }
+        if (head_hold_center_snapshot()) {
+            if (fabsf(head_angle_rad()) > HEAD_ENCODER_ERROR_TOLERANCE_DEG
+                    * RAD_PER_DEG
+                && !head_move_to_angle(0.0f)) {
+                ESP_LOGE(TAG, "Head failed to hold its center reference");
+                s_head_fault = true;
+                motor_stop();
+                return;
+            }
+            vTaskDelay(pdMS_TO_TICKS(ROBOT_HEAD_PERIOD_MS));
+            continue;
         }
 
-        phase = (phase + direction + 8) % 8;
-        const esp_err_t err = stepper_write_phase(s_half_step_sequence[phase]);
-        if (err != ESP_OK) {
-            if (!s_stepper_fault) {
-                ESP_LOGE(TAG, "Stepper GPIO output failed: %s",
-                         esp_err_to_name(err));
+        const float cruise_scan[] = {
+            0.0f,
+            -HEAD_SERVO_CRUISE_SCAN_DEG,
+            0.0f,
+            HEAD_SERVO_CRUISE_SCAN_DEG,
+            0.0f,
+        };
+        bool corner_scan_interrupted = false;
+        for (size_t i = 0; i < sizeof(cruise_scan) / sizeof(cruise_scan[0]); ++i) {
+            if (corner_scan_take_request()) {
+                head_perform_corner_scan();
+                corner_scan_interrupted = true;
+                break;
             }
-            s_stepper_fault = true;
-        } else {
-            s_stepper_position_steps += direction * STEPPER_DIRECTION_SIGN;
+            if (!head_move_to_angle(cruise_scan[i])) {
+                ESP_LOGE(TAG, "Servo head encoder tracking failed");
+                s_head_fault = true;
+                (void)ledc_set_duty(
+                    LEDC_LOW_SPEED_MODE, s_head_servo_channel, 0
+                );
+                (void)ledc_update_duty(
+                    LEDC_LOW_SPEED_MODE, s_head_servo_channel
+                );
+                robot_state_set(ROBOT_STATE_FAULT);
+                motor_stop();
+                return;
+            }
         }
-        vTaskDelay(pdMS_TO_TICKS(ROBOT_STEPPER_PERIOD_MS));
+        if (corner_scan_interrupted) {
+            continue;
+        }
+        ++cruise_cycles;
+
+        if (s_current_linear_speed_m_s <= HEAD_WIDE_SCAN_SPEED_THRESHOLD_MPS
+            || cruise_cycles % HEAD_WIDE_SCAN_EVERY_CRUISE_CYCLES == 0) {
+            const float wide_scan[] = {
+                -HEAD_SERVO_SCAN_LIMIT_DEG,
+                0.0f,
+                HEAD_SERVO_SCAN_LIMIT_DEG,
+                0.0f,
+            };
+            corner_scan_interrupted = false;
+            for (size_t i = 0; i < sizeof(wide_scan) / sizeof(wide_scan[0]); ++i) {
+                if (corner_scan_take_request()) {
+                    head_perform_corner_scan();
+                    corner_scan_interrupted = true;
+                    break;
+                }
+                if (!head_move_to_angle(wide_scan[i])) {
+                    ESP_LOGE(TAG, "Servo head encoder tracking failed");
+                    s_head_fault = true;
+                    (void)ledc_set_duty(
+                        LEDC_LOW_SPEED_MODE, s_head_servo_channel, 0
+                    );
+                    (void)ledc_update_duty(
+                        LEDC_LOW_SPEED_MODE, s_head_servo_channel
+                    );
+                    robot_state_set(ROBOT_STATE_FAULT);
+                    motor_stop();
+                    return;
+                }
+            }
+            if (corner_scan_interrupted) {
+                continue;
+            }
+        }
     }
 }
 
@@ -657,6 +1149,122 @@ static esp_err_t imu_init(void)
     return bmi160_start(&s_imu, &config);
 }
 
+static esp_err_t imu_calibrate_gyro_bias(imu_calibration_t *calibration)
+{
+    if (calibration == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    for (unsigned attempt = 1;
+         attempt <= IMU_BIAS_CALIBRATION_ATTEMPTS;
+         ++attempt) {
+        double gyro_sum[3] = {0.0};
+        double gyro_sum_squares[3] = {0.0};
+        double accel_sum[3] = {0.0};
+        bool movement_detected = false;
+
+        for (unsigned i = 0; i < IMU_BIAS_CALIBRATION_SAMPLES; ++i) {
+            bmi160_result_t result = {0};
+            const esp_err_t err = bmi160_read_data(&s_imu, &result);
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "BMI160 read failed during bias estimate: %s",
+                         esp_err_to_name(err));
+                return err;
+            }
+
+            const float gyro[3] = {
+                IMU_GYRO_X_SIGN * result.gyroX * RAD_PER_DEG,
+                IMU_GYRO_Y_SIGN * result.gyroY * RAD_PER_DEG,
+                IMU_GYRO_Z_SIGN * result.gyroZ * RAD_PER_DEG,
+            };
+            const float accel_x = IMU_ACCEL_X_SIGN
+                * result.accX * IMU_GRAVITY_M_S2;
+            const float accel_y = IMU_ACCEL_Y_SIGN
+                * result.accY * IMU_GRAVITY_M_S2;
+            const float accel_z = IMU_ACCEL_Z_SIGN
+                * result.accZ * IMU_GRAVITY_M_S2;
+            const float accel_norm = sqrtf(
+                accel_x * accel_x + accel_y * accel_y + accel_z * accel_z
+            );
+            const float gyro_norm = sqrtf(
+                gyro[0] * gyro[0] + gyro[1] * gyro[1] + gyro[2] * gyro[2]
+            );
+            const float roll_deg = atan2f(accel_y, accel_z) / RAD_PER_DEG;
+            const float pitch_deg = atan2f(
+                -accel_x, sqrtf(accel_y * accel_y + accel_z * accel_z)
+            ) / RAD_PER_DEG;
+            if (gyro_norm > IMU_BIAS_MAX_INSTANT_GYRO_RAD_S
+                || fabsf(accel_norm - IMU_GRAVITY_M_S2)
+                    > IMU_BIAS_MAX_ACCEL_NORM_ERROR_M_S2
+                || fabsf(roll_deg) > IMU_STARTUP_MAX_TILT_DEG
+                || fabsf(pitch_deg) > IMU_STARTUP_MAX_TILT_DEG) {
+                movement_detected = true;
+            }
+            for (size_t axis = 0; axis < 3; ++axis) {
+                gyro_sum[axis] += gyro[axis];
+                gyro_sum_squares[axis] +=
+                    (double)gyro[axis] * gyro[axis];
+            }
+            accel_sum[0] += accel_x;
+            accel_sum[1] += accel_y;
+            accel_sum[2] += accel_z;
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+
+        bool stable_gyro = true;
+        double gyro_mean[3] = {0.0};
+        double gyro_stddev[3] = {0.0};
+        for (size_t axis = 0; axis < 3; ++axis) {
+            gyro_mean[axis] =
+                gyro_sum[axis] / IMU_BIAS_CALIBRATION_SAMPLES;
+            const double variance = fmax(
+                0.0,
+                gyro_sum_squares[axis] / IMU_BIAS_CALIBRATION_SAMPLES
+                    - gyro_mean[axis] * gyro_mean[axis]
+            );
+            gyro_stddev[axis] = sqrt(variance);
+            stable_gyro = stable_gyro
+                && gyro_stddev[axis] <= IMU_BIAS_MAX_STDDEV_RAD_S;
+        }
+
+        if (!movement_detected
+            && stable_gyro) {
+            const float configured_bias[3] = {
+                IMU_GYRO_X_BIAS_RAD_S,
+                IMU_GYRO_Y_BIAS_RAD_S,
+                IMU_GYRO_Z_BIAS_RAD_S,
+            };
+            for (size_t axis = 0; axis < 3; ++axis) {
+                calibration->gyro_bias_rad_s[axis] =
+                    (float)gyro_mean[axis] + configured_bias[axis];
+                calibration->accel_mean_m_s2[axis] =
+                    (float)(accel_sum[axis]
+                        / IMU_BIAS_CALIBRATION_SAMPLES);
+            }
+            ESP_LOGI(TAG,
+                     "Stationary gyro bias XYZ: %.5f %.5f %.5f rad/s; "
+                     "accel mean XYZ: %.3f %.3f %.3f m/s^2",
+                     calibration->gyro_bias_rad_s[0],
+                     calibration->gyro_bias_rad_s[1],
+                     calibration->gyro_bias_rad_s[2],
+                     calibration->accel_mean_m_s2[0],
+                     calibration->accel_mean_m_s2[1],
+                     calibration->accel_mean_m_s2[2]);
+            return ESP_OK;
+        }
+
+        ESP_LOGW(TAG,
+                 "IMU calibration attempt %u rejected "
+                 "(motion/tilt=%d, gyro stddev XYZ=%.5f %.5f %.5f); "
+                 "keep robot/head still and level",
+                 attempt, movement_detected,
+                 (float)gyro_stddev[0], (float)gyro_stddev[1],
+                 (float)gyro_stddev[2]);
+        vTaskDelay(pdMS_TO_TICKS(250));
+    }
+    return ESP_ERR_INVALID_STATE;
+}
+
 static esp_err_t tof_sensor_configure(vl53l0x_handle_t sensor)
 {
     ESP_RETURN_ON_ERROR(
@@ -678,58 +1286,57 @@ static esp_err_t tof_sensor_configure(vl53l0x_handle_t sensor)
     return vl53l0x_start_measurement(sensor);
 }
 
+static esp_err_t tof_sensor_start(vl53l0x_handle_t *sensor,
+                                  i2c_master_bus_handle_t bus,
+                                  const char *name)
+{
+    esp_err_t err = vl53l0x_create(sensor, bus);
+    if (err == ESP_OK) {
+        err = vl53l0x_init(*sensor);
+    }
+    if (err == ESP_OK) {
+        err = tof_sensor_configure(*sensor);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "%s VL53L0X initialization failed: %s",
+                 name, esp_err_to_name(err));
+    }
+    return err;
+}
+
 static esp_err_t tof_init(void)
 {
-    const gpio_config_t xshut_config = {
-        .pin_bit_mask = (1ULL << GPIO_TOF_FRONT_XSHUT)
-            | (1ULL << GPIO_TOF_REAR_XSHUT),
-        .mode = GPIO_MODE_OUTPUT,
-        .pull_up_en = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
-    };
-    ESP_RETURN_ON_ERROR(gpio_config(&xshut_config), TAG, "ToF XSHUT GPIO");
-    ESP_RETURN_ON_ERROR(gpio_set_level(GPIO_TOF_FRONT_XSHUT, 0), TAG, "front XSHUT");
-    ESP_RETURN_ON_ERROR(gpio_set_level(GPIO_TOF_REAR_XSHUT, 0), TAG, "rear XSHUT");
-    vTaskDelay(pdMS_TO_TICKS(10));
+    void *shared_imu_bus = NULL;
+    ESP_RETURN_ON_ERROR(
+        i2cdev_get_shared_handle(I2C_NUM_0, &shared_imu_bus),
+        TAG, "BMI160 shared I2C bus"
+    );
+    s_tof_front_bus = (i2c_master_bus_handle_t)shared_imu_bus;
+    s_tof_front_ready = tof_sensor_start(
+        &s_tof_front, s_tof_front_bus, "Front"
+    ) == ESP_OK;
 
-    const i2c_master_bus_config_t bus_config = {
+    const i2c_master_bus_config_t rear_bus_config = {
         .i2c_port = I2C_NUM_1,
-        .sda_io_num = GPIO_TOF_SDA,
-        .scl_io_num = GPIO_TOF_SCL,
+        .sda_io_num = GPIO_TOF_REAR_SDA,
+        .scl_io_num = GPIO_TOF_REAR_SCL,
         .clk_source = I2C_CLK_SRC_DEFAULT,
         .glitch_ignore_cnt = 7,
         .flags.enable_internal_pullup = false,
     };
-    ESP_RETURN_ON_ERROR(
-        i2c_new_master_bus(&bus_config, &s_tof_bus),
-        TAG, "ToF I2C bus"
-    );
-
-    ESP_RETURN_ON_ERROR(gpio_set_level(GPIO_TOF_FRONT_XSHUT, 1), TAG, "front wake");
-    vTaskDelay(pdMS_TO_TICKS(10));
-    ESP_RETURN_ON_ERROR(
-        vl53l0x_create(&s_tof_front, s_tof_bus),
-        TAG, "front create"
-    );
-    ESP_RETURN_ON_ERROR(vl53l0x_init(s_tof_front), TAG, "front init");
-    ESP_RETURN_ON_ERROR(
-        vl53l0x_set_address(s_tof_front, s_tof_bus, TOF_FRONT_I2C_ADDRESS),
-        TAG, "front address"
-    );
-    ESP_RETURN_ON_ERROR(
-        tof_sensor_configure(s_tof_front),
-        TAG, "front ranging"
-    );
-
-    ESP_RETURN_ON_ERROR(gpio_set_level(GPIO_TOF_REAR_XSHUT, 1), TAG, "rear wake");
-    vTaskDelay(pdMS_TO_TICKS(10));
-    ESP_RETURN_ON_ERROR(
-        vl53l0x_create(&s_tof_rear, s_tof_bus),
-        TAG, "rear create"
-    );
-    ESP_RETURN_ON_ERROR(vl53l0x_init(s_tof_rear), TAG, "rear init");
-    return tof_sensor_configure(s_tof_rear);
+    esp_err_t err = i2c_new_master_bus(&rear_bus_config, &s_tof_rear_bus);
+    if (err == ESP_OK) {
+        s_tof_rear_ready = tof_sensor_start(
+            &s_tof_rear, s_tof_rear_bus, "Rear"
+        ) == ESP_OK;
+    } else {
+        ESP_LOGE(TAG, "Rear ToF I2C bus initialization failed: %s",
+                 esp_err_to_name(err));
+    }
+    if (!s_tof_front_ready && !s_tof_rear_ready) {
+        ESP_LOGE(TAG, "Both ToF sensors are unavailable; autonomous motion locked");
+    }
+    return ESP_OK;
 }
 
 static void imu_task(void *arg)
@@ -745,16 +1352,29 @@ static void imu_task(void *arg)
             const float ax = IMU_ACCEL_X_SIGN * result.accX * IMU_GRAVITY_M_S2;
             const float ay = IMU_ACCEL_Y_SIGN * result.accY * IMU_GRAVITY_M_S2;
             const float az = IMU_ACCEL_Z_SIGN * result.accZ * IMU_GRAVITY_M_S2;
+            const float gyro_x = IMU_GYRO_X_SIGN
+                * result.gyroX * RAD_PER_DEG
+                - s_imu_calibration.gyro_bias_rad_s[0];
+            const float gyro_y = IMU_GYRO_Y_SIGN
+                * result.gyroY * RAD_PER_DEG
+                - s_imu_calibration.gyro_bias_rad_s[1];
             const float accel_delta = fabsf(
                 sqrtf(ax * ax + ay * ay + az * az) - IMU_GRAVITY_M_S2
             );
             const imu_sample_t sample = {
                 .timestamp_us = esp_timer_get_time(),
+                .gyro_x_rad_s = gyro_x,
+                .gyro_y_rad_s = gyro_y,
                 .gyro_z_rad_s = IMU_GYRO_Z_SIGN
-                    * result.gyroZ * RAD_PER_DEG,
+                    * result.gyroZ * RAD_PER_DEG
+                    - s_imu_calibration.gyro_bias_rad_s[2],
                 .accel_x_m_s2 = ax,
                 .accel_y_m_s2 = ay,
                 .accel_z_m_s2 = az,
+                .roll_deg = atan2f(ay, az) / RAD_PER_DEG,
+                .pitch_deg = atan2f(
+                    -ax, sqrtf(ay * ay + az * az)
+                ) / RAD_PER_DEG,
                 .valid = true,
                 .impact = accel_delta >= IMU_COLLISION_DELTA_M_S2,
             };
@@ -792,6 +1412,51 @@ static bool read_tof_if_ready(vl53l0x_handle_t sensor,
     return true;
 }
 
+static bool tof_startup_median(vl53l0x_handle_t sensor,
+                               const char *name,
+                               float *median_distance_m)
+{
+    uint16_t samples[TOF_STARTUP_VALID_SAMPLES];
+    size_t sample_count = 0;
+    const int64_t deadline_us = esp_timer_get_time()
+        + (int64_t)TOF_STARTUP_TIMEOUT_MS * 1000;
+
+    while (sample_count < TOF_STARTUP_VALID_SAMPLES
+           && esp_timer_get_time() < deadline_us) {
+        vl53l0x_data_t data = {0};
+        bool valid = false;
+        if (!read_tof_if_ready(sensor, &data, &valid)) {
+            ESP_LOGW(TAG, "%s ToF startup read failed", name);
+            return false;
+        }
+        if (valid) {
+            samples[sample_count++] = data.distance_mm;
+        }
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+
+    if (sample_count != TOF_STARTUP_VALID_SAMPLES) {
+        ESP_LOGW(TAG, "%s ToF startup check got %u/%u valid samples",
+                 name, (unsigned)sample_count,
+                 (unsigned)TOF_STARTUP_VALID_SAMPLES);
+        return false;
+    }
+
+    for (size_t i = 1; i < sample_count; ++i) {
+        const uint16_t value = samples[i];
+        size_t j = i;
+        while (j > 0 && samples[j - 1] > value) {
+            samples[j] = samples[j - 1];
+            --j;
+        }
+        samples[j] = value;
+    }
+    *median_distance_m = samples[sample_count / 2] * 0.001f;
+    ESP_LOGI(TAG, "%s ToF startup median: %.3f m",
+             name, *median_distance_m);
+    return true;
+}
+
 static void update_side_range(sensor_state_t *state, bool left, float distance_m,
                               int64_t timestamp_us)
 {
@@ -809,6 +1474,7 @@ static void update_side_range(sensor_state_t *state, bool left, float distance_m
 static void process_tof_sample(sensor_state_t *state, bool valid,
                                const vl53l0x_data_t *data,
                                float sensor_mount_angle_rad,
+                               bool front_sensor,
                                const nav_pose_t *pose,
                                int64_t timestamp_us)
 {
@@ -823,6 +1489,7 @@ static void process_tof_sample(sensor_state_t *state, bool valid,
     const float distance_m = data->distance_mm * 0.001f;
     const float forward_component = cosf(beam_angle);
     const float left_component = sinf(beam_angle);
+    const float absolute_beam_angle = fabsf(beam_angle);
     append_scan_point(
         pose->x_m + (TOF_SENSOR_OFFSET_M + distance_m)
             * cosf(beam_angle_global),
@@ -830,6 +1497,16 @@ static void process_tof_sample(sensor_state_t *state, bool valid,
             * sinf(beam_angle_global),
         timestamp_us
     );
+
+    if (front_sensor
+        && fabsf(absolute_beam_angle
+                 - HEAD_SERVO_SCAN_LIMIT_DEG * RAD_PER_DEG)
+            <= 10.0f * RAD_PER_DEG) {
+        const size_t side = left_component > 0.0f ? 0U : 1U;
+        state->corner_scan_clearance_m[side] =
+            (TOF_SENSOR_OFFSET_M + distance_m) * fabsf(left_component);
+        state->corner_scan_timestamp_us[side] = timestamp_us;
+    }
 
     if (fabsf(beam_angle) <= TOF_FORWARD_CONE_DEG * RAD_PER_DEG
         && forward_component > 0.0f) {
@@ -844,7 +1521,6 @@ static void process_tof_sample(sensor_state_t *state, bool valid,
         }
     }
 
-    const float absolute_beam_angle = fabsf(beam_angle);
     const float side_limit = PI_F
         - TOF_SIDE_MIN_ANGLE_DEG * RAD_PER_DEG;
     if (absolute_beam_angle >= TOF_SIDE_MIN_ANGLE_DEG * RAD_PER_DEG
@@ -870,26 +1546,52 @@ static void tof_task(void *arg)
         .left_clearance_m = NAN,
         .right_clearance_m = NAN,
         .forward_range_m = NAN,
+        .corner_scan_clearance_m = {NAN, NAN},
     };
+    uint8_t front_io_errors = 0;
+    uint8_t rear_io_errors = 0;
 
     for (;;) {
-        state.head_angle_rad = s_stepper_position_steps
-            * (2.0f * PI_F / STEPPER_HALF_STEPS_PER_OUTPUT_REV);
-        state.fault = s_stepper_fault;
+        const bool reset_scan = scan_point_reset_take_request();
+        if (reset_scan) {
+            s_scan_point_count = 0;
+            s_scan_write_index = 0;
+            state = (sensor_state_t) {
+                .left_clearance_m = NAN,
+                .right_clearance_m = NAN,
+                .forward_range_m = NAN,
+                .corner_scan_clearance_m = {NAN, NAN},
+            };
+        }
+        state.head_angle_rad = head_angle_rad();
 
         vl53l0x_data_t front_data = {0};
         vl53l0x_data_t rear_data = {0};
         bool front_valid = false;
         bool rear_valid = false;
-        const bool front_ok = read_tof_if_ready(
-            s_tof_front, &front_data, &front_valid
-        );
-        const bool rear_ok = read_tof_if_ready(
-            s_tof_rear, &rear_data, &rear_valid
-        );
-        if (!front_ok || !rear_ok) {
-            state.fault = true;
+        const bool front_ok = s_tof_front_ready
+            && read_tof_if_ready(s_tof_front, &front_data, &front_valid);
+        const bool rear_ok = s_tof_rear_ready
+            && read_tof_if_ready(s_tof_rear, &rear_data, &rear_valid);
+        if (front_ok) {
+            front_io_errors = 0;
+        } else if (front_io_errors < UINT8_MAX) {
+            ++front_io_errors;
         }
+        if (rear_ok) {
+            rear_io_errors = 0;
+        } else if (rear_io_errors < UINT8_MAX) {
+            ++rear_io_errors;
+        }
+        state.front_sensor_fault = !s_tof_front_ready
+            || front_io_errors >= TOF_IO_ERROR_LIMIT;
+        state.rear_sensor_fault = !s_tof_rear_ready
+            || rear_io_errors >= TOF_IO_ERROR_LIMIT;
+        state.degraded = !s_tof_front_startup_valid
+            || !s_tof_rear_startup_valid
+            || state.front_sensor_fault || state.rear_sensor_fault;
+        state.fault = s_head_fault
+            || (state.front_sensor_fault && state.rear_sensor_fault);
 
         const int64_t now_us = esp_timer_get_time();
         const nav_pose_t pose = pose_snapshot();
@@ -898,6 +1600,7 @@ static void tof_task(void *arg)
             front_valid,
             &front_data,
             TOF_FRONT_MOUNT_ANGLE_DEG * RAD_PER_DEG,
+            true,
             &pose,
             now_us
         );
@@ -906,6 +1609,7 @@ static void tof_task(void *arg)
             rear_valid,
             &rear_data,
             TOF_REAR_MOUNT_ANGLE_DEG * RAD_PER_DEG,
+            false,
             &pose,
             now_us
         );
@@ -914,6 +1618,9 @@ static void tof_task(void *arg)
         state.left_valid = state.left_timestamp_us > 0;
         state.right_valid = state.right_timestamp_us > 0;
         xQueueOverwrite(s_sensor_queue, &state);
+        if (reset_scan) {
+            scan_point_reset_acknowledge();
+        }
         vTaskDelayUntil(&last_wake, period);
     }
 }
@@ -925,10 +1632,40 @@ static float wheel_distance_from_delta(int64_t delta_counts)
         * wheel_circumference_m;
 }
 
-static float wheel_speed_from_delta(int64_t delta_counts, float dt_s)
+static float wheel_speed_estimator_update(
+    wheel_speed_estimator_t *estimator, int64_t delta_counts,
+    int64_t now_us)
 {
-    return dt_s > 0.0f
-        ? wheel_distance_from_delta(delta_counts) / dt_s : 0.0f;
+    if (estimator == NULL) {
+        return 0.0f;
+    }
+
+    if (delta_counts != 0) {
+        const int64_t pulse_interval_us = now_us - estimator->last_pulse_us;
+        if (pulse_interval_us > 0) {
+            const float measured_speed = wheel_distance_from_delta(delta_counts)
+                * 1000000.0f / (float)pulse_interval_us;
+            if (estimator->filtered_speed_m_s * measured_speed < 0.0f) {
+                estimator->filtered_speed_m_s = measured_speed;
+            } else {
+                estimator->filtered_speed_m_s =
+                    ENCODER_SPEED_FILTER_ALPHA * measured_speed
+                    + (1.0f - ENCODER_SPEED_FILTER_ALPHA)
+                        * estimator->filtered_speed_m_s;
+            }
+        }
+        estimator->last_pulse_us = now_us;
+    } else if (fabsf(estimator->filtered_speed_m_s) > 0.0f) {
+        const float distance_per_count = PI_F * WHEEL_DIAMETER_M
+            / encoder_counts_per_wheel_revolution();
+        const float expected_interval_us = distance_per_count
+            / fabsf(estimator->filtered_speed_m_s) * 1000000.0f;
+        if ((float)(now_us - estimator->last_pulse_us)
+            >= ENCODER_SPEED_STALE_INTERVAL_FACTOR * expected_interval_us) {
+            estimator->filtered_speed_m_s = 0.0f;
+        }
+    }
+    return estimator->filtered_speed_m_s;
 }
 
 static float planned_speed_from_scan(const sensor_state_t *sensors,
@@ -992,9 +1729,17 @@ static void control_task(void *arg)
     (void)arg;
     TickType_t last_wake = xTaskGetTickCount();
     const TickType_t period = pdMS_TO_TICKS(ROBOT_CONTROL_PERIOD_MS);
-    int64_t previous_left_count = encoder_snapshot(WHEEL_LEFT);
-    int64_t previous_right_count = encoder_snapshot(WHEEL_RIGHT);
+    int64_t previous_left_count = encoder_snapshot(
+        (encoder_id_t)WHEEL_LEFT
+    );
+    int64_t previous_right_count = encoder_snapshot(
+        (encoder_id_t)WHEEL_RIGHT
+    );
     int64_t previous_update_us = esp_timer_get_time();
+    wheel_speed_estimator_t wheel_speed_estimators[2] = {
+        {.last_pulse_us = previous_update_us},
+        {.last_pulse_us = previous_update_us},
+    };
     int64_t last_wall_measurement_us[2] = {0, 0};
     wheel_controller_state_t left_controller = {0};
     wheel_controller_state_t right_controller = {0};
@@ -1008,8 +1753,21 @@ static void control_task(void *arg)
     float start_heading_rad = 0.0f;
     size_t track_cursor = 0;
     nav_pose_t pose = pose_snapshot();
-    bool impact_latched = false;
+    int64_t last_wheel_motion_us[2] = {0, 0};
+    int64_t gyro_error_since_us = 0;
+    int64_t tilt_error_since_us = 0;
+    uint64_t wrong_direction_counts[2] = {0, 0};
+    float previous_wheel_targets[2] = {0.0f, 0.0f};
+    bool startup_obstacle_blocked = s_startup_front_obstacle;
+    bool safety_fault_latched = false;
+    bool encoder_fault_latched = false;
+    bool motor_output_fault_latched = false;
     bool estop_was_active = false;
+    corner_phase_t corner_phase = CORNER_PHASE_FOLLOWING;
+    float corner_target_heading_rad = 0.0f;
+    int64_t corner_turn_started_us = 0;
+    int64_t corner_turn_stable_since_us = 0;
+    int64_t corner_reacquire_started_us = 0;
 
     for (;;) {
         imu_sample_t imu = {0};
@@ -1020,8 +1778,12 @@ static void control_task(void *arg)
             s_sensor_queue, &sensors, 0
         ) == pdTRUE;
 
-        const int64_t left_count = encoder_snapshot(WHEEL_LEFT);
-        const int64_t right_count = encoder_snapshot(WHEEL_RIGHT);
+        const int64_t left_count = encoder_snapshot(
+            (encoder_id_t)WHEEL_LEFT
+        );
+        const int64_t right_count = encoder_snapshot(
+            (encoder_id_t)WHEEL_RIGHT
+        );
         const int64_t elapsed_us = now_us - previous_update_us;
         const float dt_s = elapsed_us >= 1000
             ? (float)elapsed_us * 1.0e-6f
@@ -1030,17 +1792,109 @@ static void control_task(void *arg)
 
         const int64_t delta_left_counts = left_count - previous_left_count;
         const int64_t delta_right_counts = right_count - previous_right_count;
-        const float left_speed = wheel_speed_from_delta(
-            delta_left_counts, dt_s
+        const float left_speed = wheel_speed_estimator_update(
+            &wheel_speed_estimators[WHEEL_LEFT], delta_left_counts, now_us
         );
-        const float right_speed = wheel_speed_from_delta(
-            delta_right_counts, dt_s
+        const float right_speed = wheel_speed_estimator_update(
+            &wheel_speed_estimators[WHEEL_RIGHT], delta_right_counts, now_us
         );
         previous_left_count = left_count;
         previous_right_count = right_count;
 
         const bool imu_fresh = have_imu && imu.valid
             && now_us - imu.timestamp_us <= 50000;
+
+        const int64_t wheel_deltas[2] = {
+            delta_left_counts,
+            delta_right_counts,
+        };
+        for (size_t wheel = 0; wheel < 2; ++wheel) {
+            if (wheel_deltas[wheel] != 0) {
+                last_wheel_motion_us[wheel] = now_us;
+                if (previous_wheel_targets[wheel] * wheel_deltas[wheel] < 0.0f) {
+                    wrong_direction_counts[wheel] +=
+                        (uint64_t)llabs(wheel_deltas[wheel]);
+                } else {
+                    wrong_direction_counts[wheel] = 0;
+                }
+            } else if (fabsf(previous_wheel_targets[wheel])
+                       < ENCODER_STALL_MIN_SPEED_MPS) {
+                last_wheel_motion_us[wheel] = now_us;
+                wrong_direction_counts[wheel] = 0;
+            }
+
+            if (fabsf(previous_wheel_targets[wheel])
+                    >= ENCODER_STALL_MIN_SPEED_MPS
+                && last_wheel_motion_us[wheel] == 0) {
+                last_wheel_motion_us[wheel] = now_us;
+            }
+
+            if (wrong_direction_counts[wheel]
+                    >= ENCODER_WRONG_DIRECTION_COUNT_LIMIT) {
+                if (!encoder_fault_latched) {
+                    ESP_LOGE(TAG,
+                             "Wheel %u encoder direction disagrees with command",
+                             (unsigned)wheel);
+                }
+                encoder_fault_latched = true;
+            }
+            if (fabsf(previous_wheel_targets[wheel])
+                    >= ENCODER_STALL_MIN_SPEED_MPS
+                && now_us - last_wheel_motion_us[wheel]
+                    >= (int64_t)ENCODER_STALL_TIMEOUT_MS * 1000) {
+                if (!encoder_fault_latched) {
+                    ESP_LOGE(TAG,
+                             "Wheel %u commanded without encoder pulses; "
+                             "latching drive fault",
+                             (unsigned)wheel);
+                }
+                encoder_fault_latched = true;
+            }
+        }
+
+        const bool excessive_tilt = imu_fresh
+            && (fabsf(imu.roll_deg) > IMU_RUNTIME_MAX_TILT_DEG
+                || fabsf(imu.pitch_deg) > IMU_RUNTIME_MAX_TILT_DEG);
+        if (excessive_tilt) {
+            if (tilt_error_since_us == 0) {
+                tilt_error_since_us = now_us;
+            } else if (now_us - tilt_error_since_us
+                       >= (int64_t)IMU_TILT_PERSIST_MS * 1000) {
+                if (!safety_fault_latched) {
+                    ESP_LOGE(TAG,
+                             "IMU tilt exceeded runtime limit; latching stop");
+                }
+                safety_fault_latched = true;
+            }
+        } else {
+            tilt_error_since_us = 0;
+        }
+
+        const float angular_rate_error = imu_fresh
+            ? fabsf(imu.gyro_z_rad_s
+                - s_commanded_angular_speed_rad_s)
+            : 0.0f;
+        const bool unexpected_rotation = imu_fresh
+            && (angular_rate_error > IMU_UNCOMMANDED_GYRO_ERROR_RAD_S
+                || fabsf(imu.gyro_x_rad_s)
+                    > IMU_UNCOMMANDED_GYRO_ERROR_RAD_S
+                || fabsf(imu.gyro_y_rad_s)
+                    > IMU_UNCOMMANDED_GYRO_ERROR_RAD_S);
+        if (unexpected_rotation) {
+            if (gyro_error_since_us == 0) {
+                gyro_error_since_us = now_us;
+            } else if (now_us - gyro_error_since_us
+                       >= (int64_t)IMU_UNCOMMANDED_GYRO_PERSIST_MS * 1000) {
+                if (!safety_fault_latched) {
+                    ESP_LOGE(TAG,
+                             "Unexpected IMU rotation; latching drive stop");
+                }
+                safety_fault_latched = true;
+            }
+        } else {
+            gyro_error_since_us = 0;
+        }
+
         const float left_delta_m = wheel_distance_from_delta(delta_left_counts);
         const float right_delta_m =
             wheel_distance_from_delta(delta_right_counts);
@@ -1070,7 +1924,10 @@ static void control_task(void *arg)
         for (size_t side = 0; side < 2; ++side) {
             const int64_t sample_time =
                 sensors.wall_measurement_timestamp_us[side];
-            wall_measurements_valid[side] = have_sensors
+            wall_measurements_valid[side] =
+                corner_phase != CORNER_PHASE_SCANNING
+                && corner_phase != CORNER_PHASE_TURNING
+                && have_sensors
                 && sensors.wall_lines[side].valid
                 && sample_time > last_wall_measurement_us[side]
                 && now_us - sample_time
@@ -1101,26 +1958,260 @@ static void control_task(void *arg)
             && sensors.navigation_valid;
 
         if (imu_fresh && imu.impact) {
-            impact_latched = true;
-            ESP_LOGE(TAG, "Impact detected; wheel motors latched off until reboot");
+            if (!safety_fault_latched) {
+                ESP_LOGE(TAG,
+                         "Impact detected; wheel motors latched off until reboot");
+            }
+            safety_fault_latched = true;
         }
 
-        if (!ROBOT_MOTOR_ENABLE || estop_active
-            || !imu_fresh || !sides_fresh || !forward_fresh
-            || !navigation_fresh || impact_latched) {
+        if (startup_obstacle_blocked && s_initial_scan_complete
+            && forward_fresh
+            && sensors.forward_range_m > TOF_STOP_DISTANCE_M) {
+            startup_obstacle_blocked = false;
+            ESP_LOGI(TAG,
+                     "Initial obstacle gate cleared by fresh post-scan ToF");
+        }
+
+        if (safety_fault_latched) {
+            robot_state_set(ROBOT_STATE_EMERGENCY);
             wheel_controller_reset(&left_controller);
             wheel_controller_reset(&right_controller);
             previous_linear_speed = 0.0f;
+            s_current_linear_speed_m_s = 0.0f;
+            s_commanded_angular_speed_rad_s = 0.0f;
+            previous_wheel_targets[0] = 0.0f;
+            previous_wheel_targets[1] = 0.0f;
             motor_stop();
-            if (ROBOT_MOTOR_ENABLE && estop_active && !estop_was_active) {
-                ESP_LOGW(TAG, "Emergency stop active; TB6612 disabled");
+        } else if (encoder_fault_latched || motor_output_fault_latched
+                   || s_head_fault
+                   || (have_sensors && sensors.fault)
+                   || !s_tof_front_startup_valid) {
+            robot_state_set(ROBOT_STATE_FAULT);
+            wheel_controller_reset(&left_controller);
+            wheel_controller_reset(&right_controller);
+            previous_linear_speed = 0.0f;
+            s_current_linear_speed_m_s = 0.0f;
+            s_commanded_angular_speed_rad_s = 0.0f;
+            previous_wheel_targets[0] = 0.0f;
+            previous_wheel_targets[1] = 0.0f;
+            motor_stop();
+        } else if (estop_active) {
+            robot_state_set(ROBOT_STATE_EMERGENCY);
+            wheel_controller_reset(&left_controller);
+            wheel_controller_reset(&right_controller);
+            previous_linear_speed = 0.0f;
+            s_current_linear_speed_m_s = 0.0f;
+            s_commanded_angular_speed_rad_s = 0.0f;
+            previous_wheel_targets[0] = 0.0f;
+            previous_wheel_targets[1] = 0.0f;
+            motor_stop();
+            if (!estop_was_active) {
+                ESP_LOGW(TAG, "Emergency stop active; drive outputs stopped");
             }
+        } else if (corner_phase == CORNER_PHASE_BLOCKED) {
+            robot_state_set(ROBOT_STATE_OBSTACLE_STOP);
+            s_current_linear_speed_m_s = 0.0f;
+            s_commanded_angular_speed_rad_s = 0.0f;
+            previous_wheel_targets[0] = 0.0f;
+            previous_wheel_targets[1] = 0.0f;
+            motor_stop();
+        } else if (corner_phase == CORNER_PHASE_SCANNING) {
+            robot_state_set(ROBOT_STATE_CORNER_SCAN);
+            wheel_controller_reset(&left_controller);
+            wheel_controller_reset(&right_controller);
+            previous_linear_speed = 0.0f;
+            s_current_linear_speed_m_s = 0.0f;
+            s_commanded_angular_speed_rad_s = 0.0f;
+            previous_wheel_targets[0] = 0.0f;
+            previous_wheel_targets[1] = 0.0f;
+            motor_stop();
+
+            const corner_scan_result_t scan = corner_scan_snapshot();
+            if (scan.complete) {
+                const int direction = corner_select_turn_direction(&scan);
+                if (direction == 0) {
+                    ESP_LOGE(TAG,
+                             "Corner scan found no side with enough clearance; "
+                             "holding stopped");
+                    corner_phase = CORNER_PHASE_BLOCKED;
+                    robot_state_set(ROBOT_STATE_OBSTACLE_STOP);
+                } else {
+                    corner_target_heading_rad = nav_wrap_angle(
+                        pose.theta_rad + direction * PI_F * 0.5f
+                    );
+                    corner_turn_started_us = now_us;
+                    corner_turn_stable_since_us = 0;
+                    corner_phase = CORNER_PHASE_TURNING;
+                    head_hold_center_set(true);
+                    ESP_LOGI(TAG,
+                             "Corner exit selected: %s, target yaw=%.3f rad",
+                             direction > 0 ? "left" : "right",
+                             corner_target_heading_rad);
+                }
+            }
+        } else if (corner_phase == CORNER_PHASE_TURNING) {
+            robot_state_set(ROBOT_STATE_TURNING);
+            s_current_linear_speed_m_s = 0.0f;
+            if (!imu_fresh || !forward_fresh) {
+                robot_state_set(ROBOT_STATE_WAITING_FOR_SENSORS);
+                s_commanded_angular_speed_rad_s = 0.0f;
+                previous_wheel_targets[0] = 0.0f;
+                previous_wheel_targets[1] = 0.0f;
+                wheel_controller_reset(&left_controller);
+                wheel_controller_reset(&right_controller);
+                motor_stop();
+            } else if (sensors.forward_range_m <= TOF_STOP_DISTANCE_M) {
+                ESP_LOGE(TAG,
+                         "Corner turn clearance became critical; stopping");
+                corner_phase = CORNER_PHASE_BLOCKED;
+                robot_state_set(ROBOT_STATE_OBSTACLE_STOP);
+                s_commanded_angular_speed_rad_s = 0.0f;
+                previous_wheel_targets[0] = 0.0f;
+                previous_wheel_targets[1] = 0.0f;
+                motor_stop();
+            } else if (now_us - corner_turn_started_us
+                       >= (int64_t)CORNER_TURN_TIMEOUT_MS * 1000) {
+                ESP_LOGE(TAG, "90-degree turn timed out; latching emergency stop");
+                safety_fault_latched = true;
+                robot_state_set(ROBOT_STATE_EMERGENCY);
+                s_commanded_angular_speed_rad_s = 0.0f;
+                previous_wheel_targets[0] = 0.0f;
+                previous_wheel_targets[1] = 0.0f;
+                motor_stop();
+            } else {
+                const float heading_error = nav_wrap_angle(
+                    corner_target_heading_rad - pose.theta_rad
+                );
+                const bool heading_settled =
+                    fabsf(heading_error)
+                        <= CORNER_TURN_TOLERANCE_DEG * RAD_PER_DEG
+                    && fabsf(imu.gyro_z_rad_s)
+                        <= CORNER_TURN_RATE_TOLERANCE_RAD_S;
+                float angular_speed = 0.0f;
+                if (heading_settled) {
+                    if (corner_turn_stable_since_us == 0) {
+                        corner_turn_stable_since_us = now_us;
+                    } else if (now_us - corner_turn_stable_since_us
+                               >= (int64_t)CORNER_TURN_STABLE_MS * 1000) {
+                        corner_phase = CORNER_PHASE_REACQUIRING;
+                        corner_reacquire_started_us = now_us;
+                        scan_point_reset_request();
+                        head_hold_center_set(false);
+                        wheel_controller_reset(&left_controller);
+                        wheel_controller_reset(&right_controller);
+                        s_commanded_angular_speed_rad_s = 0.0f;
+                        previous_wheel_targets[0] = 0.0f;
+                        previous_wheel_targets[1] = 0.0f;
+                        motor_stop();
+                    }
+                } else {
+                    corner_turn_stable_since_us = 0;
+                    angular_speed = fminf(
+                        fmaxf(CORNER_TURN_KP * heading_error
+                                  - CORNER_TURN_KD * imu.gyro_z_rad_s,
+                              -CORNER_TURN_MAX_ANGULAR_RAD_S),
+                        CORNER_TURN_MAX_ANGULAR_RAD_S
+                    );
+                }
+
+                if (corner_phase == CORNER_PHASE_TURNING) {
+                    const float left_target =
+                        -angular_speed * WHEEL_BASE_M * 0.5f;
+                    const float right_target =
+                        angular_speed * WHEEL_BASE_M * 0.5f;
+                    s_commanded_angular_speed_rad_s = angular_speed;
+                    previous_wheel_targets[0] = left_target;
+                    previous_wheel_targets[1] = right_target;
+                    const esp_err_t left_err = set_motor_output(
+                        WHEEL_LEFT, left_target, left_speed, dt_s,
+                        &left_controller
+                    );
+                    const esp_err_t right_err = set_motor_output(
+                        WHEEL_RIGHT, right_target, right_speed, dt_s,
+                        &right_controller
+                    );
+                    if (left_err != ESP_OK || right_err != ESP_OK
+                        || motor_standby(true) != ESP_OK) {
+                        ESP_LOGE(TAG,
+                                 "Motor output failed during corner turn; "
+                                 "latching drive fault");
+                        motor_output_fault_latched = true;
+                        robot_state_set(ROBOT_STATE_FAULT);
+                        s_commanded_angular_speed_rad_s = 0.0f;
+                        previous_wheel_targets[0] = 0.0f;
+                        previous_wheel_targets[1] = 0.0f;
+                        motor_stop();
+                    }
+                }
+            }
+        } else if (corner_phase == CORNER_PHASE_REACQUIRING) {
+            robot_state_set(ROBOT_STATE_CORNER_VALIDATE);
+            wheel_controller_reset(&left_controller);
+            wheel_controller_reset(&right_controller);
+            previous_linear_speed = 0.0f;
+            s_current_linear_speed_m_s = 0.0f;
+            s_commanded_angular_speed_rad_s = 0.0f;
+            previous_wheel_targets[0] = 0.0f;
+            previous_wheel_targets[1] = 0.0f;
+            motor_stop();
+
+            if (now_us - corner_reacquire_started_us
+                >= (int64_t)CORNER_REACQUIRE_TIMEOUT_MS * 1000) {
+                ESP_LOGE(TAG,
+                         "Could not reacquire both corridor walls after turn");
+                corner_phase = CORNER_PHASE_BLOCKED;
+            } else if (scan_point_reset_was_acknowledged()
+                       && navigation_fresh && sides_fresh && forward_fresh
+                       && sensors.forward_range_m > TOF_STOP_DISTANCE_M) {
+                corner_phase = CORNER_PHASE_FOLLOWING;
+                center_history_count = 0;
+                filtered_curvature = 0.0f;
+                ESP_LOGI(TAG,
+                         "New corridor heading validated; resuming wall following");
+            }
+        } else if (corner_phase == CORNER_PHASE_FOLLOWING
+                   && forward_fresh
+                   && sensors.forward_range_m
+                       <= CORNER_APPROACH_DISTANCE_M
+                   && sensors.forward_range_m > TOF_STOP_DISTANCE_M) {
+            ESP_LOGI(TAG,
+                     "Corner ahead at %.3f m; stopping for a wide scan",
+                     sensors.forward_range_m);
+            corner_phase = CORNER_PHASE_SCANNING;
+            corner_scan_request();
+            wheel_controller_reset(&left_controller);
+            wheel_controller_reset(&right_controller);
+            previous_linear_speed = 0.0f;
+            s_current_linear_speed_m_s = 0.0f;
+            s_commanded_angular_speed_rad_s = 0.0f;
+            previous_wheel_targets[0] = 0.0f;
+            previous_wheel_targets[1] = 0.0f;
+            motor_stop();
+        } else if (!ROBOT_MOTOR_ENABLE || !s_initial_scan_complete
+            || !imu_fresh || !sides_fresh || !forward_fresh
+            || !navigation_fresh) {
+            robot_state_set(ROBOT_STATE_WAITING_FOR_SENSORS);
+            wheel_controller_reset(&left_controller);
+            wheel_controller_reset(&right_controller);
+            previous_linear_speed = 0.0f;
+            s_current_linear_speed_m_s = 0.0f;
+            s_commanded_angular_speed_rad_s = 0.0f;
+            previous_wheel_targets[0] = 0.0f;
+            previous_wheel_targets[1] = 0.0f;
+            motor_stop();
         } else if (sensors.forward_range_m <= TOF_STOP_DISTANCE_M
+                   || startup_obstacle_blocked
                    || sensors.left_clearance_m <= TOF_STOP_DISTANCE_M
                    || sensors.right_clearance_m <= TOF_STOP_DISTANCE_M) {
+            robot_state_set(ROBOT_STATE_OBSTACLE_STOP);
             wheel_controller_reset(&left_controller);
             wheel_controller_reset(&right_controller);
             previous_linear_speed = 0.0f;
+            s_current_linear_speed_m_s = 0.0f;
+            s_commanded_angular_speed_rad_s = 0.0f;
+            previous_wheel_targets[0] = 0.0f;
+            previous_wheel_targets[1] = 0.0f;
             motor_stop();
         } else {
             const nav_point_t center_point = {
@@ -1225,7 +2316,18 @@ static void control_task(void *arg)
                 &sensors, previous_linear_speed, dt_s,
                 sensors.forward_range_m, s_track.closed
             );
-            float linear_speed = local_speed;
+            float linear_speed = sensors.degraded
+                ? fminf(local_speed, TOF_DEGRADED_MAX_LINEAR_SPEED_MPS)
+                : local_speed;
+            if (sensors.degraded) {
+                robot_state_set(ROBOT_STATE_DEGRADED);
+            } else if (sensors.forward_range_m < TOF_SLOW_DISTANCE_M) {
+                robot_state_set(ROBOT_STATE_REDUCING);
+            } else if (previous_linear_speed < ROBOT_INITIAL_LINEAR_SPEED_MPS) {
+                robot_state_set(ROBOT_STATE_START_RAMP);
+            } else {
+                robot_state_set(ROBOT_STATE_ADVANCING);
+            }
             bool planner_ok = true;
             if (s_track.closed) {
                 float track_speed = 0.0f;
@@ -1235,16 +2337,22 @@ static void control_task(void *arg)
                     ESP_LOGE(TAG, "Full-track speed lookup failed; stopping");
                     planner_ok = false;
                 } else {
-                    linear_speed = fminf(local_speed, track_speed);
+                    linear_speed = fminf(linear_speed, track_speed);
                 }
             }
             if (!planner_ok) {
+                robot_state_set(ROBOT_STATE_FAULT);
                 wheel_controller_reset(&left_controller);
                 wheel_controller_reset(&right_controller);
                 previous_linear_speed = 0.0f;
+                s_current_linear_speed_m_s = 0.0f;
+                s_commanded_angular_speed_rad_s = 0.0f;
+                previous_wheel_targets[0] = 0.0f;
+                previous_wheel_targets[1] = 0.0f;
                 motor_stop();
             } else {
                 previous_linear_speed = linear_speed;
+                s_current_linear_speed_m_s = linear_speed;
                 const float psi = sensors.heading_error_rad;
                 const float sinc_psi = fabsf(psi) > 1.0e-4f
                     ? sinf(psi) / psi : 1.0f;
@@ -1261,6 +2369,11 @@ static void control_task(void *arg)
                           -ROBOT_MAX_ANGULAR_SPEED_RAD_S),
                     ROBOT_MAX_ANGULAR_SPEED_RAD_S
                 );
+                if (fabsf(angular_speed) >= 0.1f
+                    && !sensors.degraded
+                    && sensors.forward_range_m >= TOF_SLOW_DISTANCE_M) {
+                    robot_state_set(ROBOT_STATE_TURNING);
+                }
 
                 const float left_target = fminf(
                     fmaxf(linear_speed
@@ -1274,6 +2387,9 @@ static void control_task(void *arg)
                           -ROBOT_MAX_LINEAR_SPEED_MPS),
                     ROBOT_MAX_LINEAR_SPEED_MPS
                 );
+                s_commanded_angular_speed_rad_s = angular_speed;
+                previous_wheel_targets[0] = left_target;
+                previous_wheel_targets[1] = right_target;
 
                 const esp_err_t left_err = set_motor_output(
                     WHEEL_LEFT, left_target, left_speed, dt_s,
@@ -1285,10 +2401,21 @@ static void control_task(void *arg)
                 );
                 if (left_err != ESP_OK || right_err != ESP_OK) {
                     ESP_LOGE(TAG,
-                             "Wheel motor output failed; disabling TB6612");
+                             "Wheel motor output failed; latching drive fault");
+                    motor_output_fault_latched = true;
+                    robot_state_set(ROBOT_STATE_FAULT);
+                    previous_wheel_targets[0] = 0.0f;
+                    previous_wheel_targets[1] = 0.0f;
+                    s_commanded_angular_speed_rad_s = 0.0f;
                     motor_stop();
-                } else if (gpio_set_level(GPIO_MOTOR_STBY, 1) != ESP_OK) {
-                    ESP_LOGE(TAG, "TB6612 standby control failed");
+                } else if (motor_standby(true) != ESP_OK) {
+                    ESP_LOGE(TAG,
+                             "TB6612 standby control failed; latching drive fault");
+                    motor_output_fault_latched = true;
+                    robot_state_set(ROBOT_STATE_FAULT);
+                    previous_wheel_targets[0] = 0.0f;
+                    previous_wheel_targets[1] = 0.0f;
+                    s_commanded_angular_speed_rad_s = 0.0f;
                     motor_stop();
                 }
             }
@@ -1310,12 +2437,15 @@ static void telemetry_task(void *arg)
         if (xQueuePeek(s_imu_queue, &imu, 0) == pdTRUE
             && xQueuePeek(s_sensor_queue, &sensors, 0) == pdTRUE) {
             const nav_pose_t pose = pose_snapshot();
+            const robot_state_t state = robot_state_snapshot();
             ESP_LOGI(
                 TAG,
-                "pose=(%.2f,%.2f,%.2f) e=%.3f psi=%.3f "
+                "state=%s pose=(%.2f,%.2f,%.2f) e=%.3f psi=%.3f "
                 "head=%.1f deg k=%.2f points=%u "
                 "gyro_z=%.3f bias=%.4f left=%.3f right=%.3f front=%.3f "
-                "nav=%d imu_ok=%d tof_fault=%d enc_L=%lld enc_R=%lld",
+                "nav=%d imu_ok=%d safety_fault=%d degraded=%d "
+                "enc_L=%lld enc_R=%lld enc_head=%lld",
+                robot_state_name(state),
                 pose.x_m,
                 pose.y_m,
                 pose.theta_rad,
@@ -1333,8 +2463,10 @@ static void telemetry_task(void *arg)
                 sensors.navigation_valid,
                 imu.valid,
                 sensors.fault,
-                (long long)encoder_snapshot(WHEEL_LEFT),
-                (long long)encoder_snapshot(WHEEL_RIGHT)
+                sensors.degraded,
+                (long long)encoder_snapshot((encoder_id_t)WHEEL_LEFT),
+                (long long)encoder_snapshot((encoder_id_t)WHEEL_RIGHT),
+                (long long)encoder_snapshot(ENCODER_HEAD)
             );
         }
         vTaskDelay(period);
@@ -1350,6 +2482,7 @@ static void create_task_or_abort(TaskFunction_t task, const char *name,
     );
     if (result != pdPASS) {
         ESP_LOGE(TAG, "Failed to create task %s", name);
+        robot_state_set(ROBOT_STATE_FAULT);
         motor_stop();
         ESP_ERROR_CHECK(ESP_FAIL);
     }
@@ -1359,13 +2492,34 @@ static bool robot_parameters_valid(void)
 {
     return WHEEL_DIAMETER_M > 0.0f
         && WHEEL_BASE_M > 0.0f
+        && ROBOT_BODY_WIDTH_M > 0.0f
+        && ROBOT_BODY_LENGTH_M > 0.0f
         && ROBOT_CONTROL_PERIOD_MS > 0
         && ENCODER_LINES_PER_MOTOR_REV > 0.0f
-        && ENCODER_MOTOR_TO_WHEEL_RATIO > 0.0f
+        && ENCODER_WHEEL_REV_PER_MOTOR_REV > 0.0f
         && ENCODER_COUNTS_PER_LINE_REVOLUTION > 0.0f
+        && HEAD_ENCODER_LINES_PER_OUTPUT_REV > 0.0f
+        && HEAD_ENCODER_COUNTS_PER_LINE_REVOLUTION > 0.0f
         && ROBOT_MAX_LINEAR_SPEED_MPS > 0.0f
         && ROBOT_INITIAL_LINEAR_SPEED_MPS > 0.0f
         && ROBOT_INITIAL_LINEAR_SPEED_MPS <= ROBOT_MAX_LINEAR_SPEED_MPS
+        && ENCODER_SPEED_FILTER_ALPHA > 0.0f
+        && ENCODER_SPEED_FILTER_ALPHA <= 1.0f
+        && ENCODER_SPEED_STALE_INTERVAL_FACTOR > 1.0f
+        && CORNER_APPROACH_DISTANCE_M > TOF_STOP_DISTANCE_M
+        && CORNER_TURN_OPENING_MIN_M >= ROBOT_BODY_WIDTH_M
+        && CORNER_SCAN_SAMPLES >= 3
+        && CORNER_SCAN_TIMEOUT_MS > 0
+        && CORNER_TURN_KP > 0.0f
+        && CORNER_TURN_KD >= 0.0f
+        && CORNER_TURN_MAX_ANGULAR_RAD_S > 0.0f
+        && CORNER_TURN_MAX_ANGULAR_RAD_S
+            <= ROBOT_MAX_ANGULAR_SPEED_RAD_S
+        && CORNER_TURN_TOLERANCE_DEG > 0.0f
+        && CORNER_TURN_RATE_TOLERANCE_RAD_S > 0.0f
+        && CORNER_TURN_STABLE_MS > 0
+        && CORNER_TURN_TIMEOUT_MS > 0
+        && CORNER_REACQUIRE_TIMEOUT_MS > 0
         && MOTOR_PWM_MAX_FRACTION > 0.0f
         && MOTOR_PWM_MAX_FRACTION <= 1.0f
         && MOTOR_LEFT_DEADZONE_FRACTION >= 0.0f
@@ -1384,9 +2538,17 @@ static bool robot_parameters_valid(void)
         && MOTOR_ANTI_WINDUP_GAIN >= 0.0f
         && MOTOR_ANTI_WINDUP_GAIN <= 1.0f
         && MOTOR_SPEED_INTEGRAL_OUTPUT_LIMIT > 0.0f
-        && STEPPER_HALF_STEPS_PER_OUTPUT_REV > 0.0f
-        && STEPPER_SCAN_LIMIT_DEG > 0.0f
-        && STEPPER_SCAN_LIMIT_DEG < 180.0f
+        && HEAD_SERVO_PWM_FREQUENCY_HZ > 0
+        && HEAD_SERVO_MIN_PULSE_US < HEAD_SERVO_CENTER_PULSE_US
+        && HEAD_SERVO_CENTER_PULSE_US < HEAD_SERVO_MAX_PULSE_US
+        && HEAD_SERVO_DEGREES_PER_REV > 0.0f
+        && HEAD_SERVO_SCAN_LIMIT_DEG > 0.0f
+        && HEAD_SERVO_SCAN_LIMIT_DEG < HEAD_SERVO_DEGREES_PER_REV * 0.5f
+        && HEAD_SERVO_INITIAL_SCAN_DEG > 0.0f
+        && HEAD_SERVO_INITIAL_SCAN_DEG <= HEAD_SERVO_SCAN_LIMIT_DEG
+        && HEAD_SERVO_CRUISE_SCAN_DEG > 0.0f
+        && HEAD_SERVO_CRUISE_SCAN_DEG <= HEAD_SERVO_SCAN_LIMIT_DEG
+        && HEAD_WIDE_SCAN_EVERY_CRUISE_CYCLES > 0
         && TOF_SCAN_POINT_CAPACITY >= TOF_SCAN_FIT_MIN_POINTS
         && TOF_SCAN_PREVIEW_BINS >= 3
         && TOF_SCAN_PREVIEW_STEP_M > 0.0f
@@ -1402,15 +2564,63 @@ static bool robot_parameters_valid(void)
         && NAV_TRACK_LOOP_CLOSURE_DISTANCE_M > 0.0f
         && NAV_TRACK_LOOP_HEADING_TOL_RAD > 0.0f
         && NAV_TRACK_PROFILE_ITERATIONS > 0
-        && (STEPPER_DIRECTION_SIGN == 1 || STEPPER_DIRECTION_SIGN == -1)
-        && (ROBOT_ESTOP_ACTIVE_LEVEL == 0 || ROBOT_ESTOP_ACTIVE_LEVEL == 1);
+        && (HEAD_ENCODER_SIGN == 1 || HEAD_ENCODER_SIGN == -1)
+        && (ROBOT_TB6612_STBY_GPIO_CONTROL
+            || ROBOT_TB6612_STBY_EXTERNAL_CUTOFF);
 }
 
 void app_main(void)
 {
+    robot_state_set(ROBOT_STATE_INITIALIZING);
     if (!robot_parameters_valid()) {
         ESP_LOGE(TAG, "Invalid reference values in robot_config.h");
+        robot_state_set(ROBOT_STATE_FAULT);
         ESP_ERROR_CHECK(ESP_ERR_INVALID_ARG);
+    }
+
+    ESP_LOGI(TAG, "INICIALIZANDO: motor PWM zero; center head manually first");
+    ESP_ERROR_CHECK(motor_init());
+    ESP_ERROR_CHECK(emergency_stop_init());
+    ESP_ERROR_CHECK(encoders_init());
+
+    robot_state_set(ROBOT_STATE_SELF_TEST);
+    ESP_LOGI(TAG, "AUTOTESTE: initializing BMI160 and independent ToF buses");
+    ESP_ERROR_CHECK(imu_init());
+    ESP_ERROR_CHECK(tof_init());
+
+    float rear_startup_median_m = NAN;
+    s_tof_front_startup_valid = s_tof_front_ready
+        && tof_startup_median(
+            s_tof_front, "Front", &s_startup_front_median_m
+        );
+    s_tof_rear_startup_valid = s_tof_rear_ready
+        && tof_startup_median(
+            s_tof_rear, "Rear", &rear_startup_median_m
+        );
+    s_startup_front_obstacle = s_tof_front_startup_valid
+        && s_startup_front_median_m <= TOF_STOP_DISTANCE_M;
+    if (!s_tof_front_startup_valid) {
+        ESP_LOGE(TAG,
+                 "Front ToF startup check failed; wheel motion remains locked");
+    } else if (s_startup_front_obstacle) {
+        ESP_LOGW(TAG,
+                 "Initial front median %.3f m is critical; "
+                 "motion waits for the scan to confirm a clear path",
+                 s_startup_front_median_m);
+    } else if (!s_tof_rear_startup_valid) {
+        ESP_LOGW(TAG,
+                 "Rear ToF unavailable; degraded speed limit will apply");
+    }
+
+    robot_state_set(ROBOT_STATE_IMU_BIAS);
+    ESP_LOGI(TAG,
+             "BIAS_IMU: hold robot still and level for about 3 seconds");
+    const esp_err_t calibration_error =
+        imu_calibrate_gyro_bias(&s_imu_calibration);
+    if (calibration_error != ESP_OK) {
+        robot_state_set(ROBOT_STATE_FAULT);
+        motor_stop();
+        ESP_ERROR_CHECK(calibration_error);
     }
 
     nav_pose_init(
@@ -1420,17 +2630,19 @@ void app_main(void)
         NAV_INITIAL_HEADING_RAD,
         NAV_INITIAL_POSITION_STD_M,
         NAV_INITIAL_HEADING_STD_RAD,
-        IMU_GYRO_Z_BIAS_RAD_S,
+        s_imu_calibration.gyro_bias_rad_s[2],
         NAV_INITIAL_GYRO_BIAS_STD_RAD_S
     );
+    ESP_LOGI(TAG, "Relative yaw reference set to %.3f rad",
+             NAV_INITIAL_HEADING_RAD);
     nav_track_reset(&s_track);
 
-    ESP_ERROR_CHECK(motor_init());
-    ESP_ERROR_CHECK(stepper_init());
-    ESP_ERROR_CHECK(emergency_stop_init());
-    ESP_ERROR_CHECK(encoders_init());
-    ESP_ERROR_CHECK(imu_init());
-    ESP_ERROR_CHECK(tof_init());
+    robot_state_set(ROBOT_STATE_HEAD_REFERENCE);
+    ESP_LOGW(TAG,
+             "No absolute head reference input: manually center the head "
+             "before power-up");
+    ESP_ERROR_CHECK(head_servo_init());
+    vTaskDelay(pdMS_TO_TICKS(500));
 
     s_imu_queue = xQueueCreate(1, sizeof(imu_sample_t));
     s_sensor_queue = xQueueCreate(1, sizeof(sensor_state_t));
@@ -1446,8 +2658,8 @@ void app_main(void)
         tof_task, "tof_scan_100hz", 6144, ROBOT_PRIORITY_TOF, ROBOT_CORE_SENSORS
     );
     create_task_or_abort(
-        stepper_task, "stepper_scan", 3072,
-        ROBOT_PRIORITY_STEPPER, ROBOT_CORE_SENSORS
+        head_servo_task, "head_servo_scan", 4096,
+        ROBOT_PRIORITY_HEAD, ROBOT_CORE_SENSORS
     );
     create_task_or_abort(
         control_task, "control_100hz", 8192,
@@ -1460,7 +2672,8 @@ void app_main(void)
 
     ESP_LOGW(TAG, "Wheel motors are %s",
              ROBOT_MOTOR_ENABLE ? "enabled" : "disabled by default");
-#if ROBOT_ESTOP_ENABLE
-    ESP_LOGW(TAG, "Wire the normally-closed emergency stop from GPIO_ESTOP to GND");
-#endif
+    ESP_LOGW(TAG,
+             "Wheel encoder motion test skipped; runtime pulse supervision enabled");
+    ESP_LOGW(TAG,
+             "Confirm the physical TB6612 STBY/power cutoff before first start");
 }

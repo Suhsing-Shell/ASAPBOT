@@ -1,165 +1,163 @@
 # Firmware ASAPBOT — ESP32-S3 / ESP-IDF
 
-Firmware inicial de navegação diferencial para dois motores DC com TB6612FNG,
-encoders em quadratura, BMI160 e dois VL53L0X em uma cabeça giratória pelo
-28BYJ-48 com ULN2003. As tarefas usam os dois núcleos do ESP32-S3.
+Firmware de navegação diferencial para dois motores RK 370CA-15370 com TB6612FNG,
+encoders em quadratura, BMI160, dois VL53L0X e cabeça com servo SG5010 e encoder
+externo. As tarefas usam os dois núcleos do ESP32-S3.
 
-> **Não é firmware pronto para dirigir sem calibração.** A compilação **valida o
-> código**, não os pinos, a montagem, os sinais dos encoders ou a estabilidade do
-> controle no robô físico. Os motores das rodas começam desabilitados.
+> **Partida autônoma habilitada.** Após as verificações de sensores e a varredura
+> inicial da cabeça, o firmware pode comandar as rodas automaticamente.
+> `ROBOT_MOTOR_ENABLE` está em `1`; ao gravar e alimentar a placa, o robô poderá
+> se mover sem outro comando. O limite configurado é `0.08 m/s` (ou `0.03 m/s`
+> se o ToF traseiro falhar). A compilação não valida a fiação, a velocidade real,
+> os limites mecânicos nem o comportamento do robô.
 
-## Requisitos e compilação
+## Compilar e gravar
 
-- ESP-IDF 6.0 ou mais recente (o projeto foi compilado com ESP-IDF 6.1).
-- A extensão Espressif ESP-IDF para VS Code ou o terminal ESP-IDF.
-- Placa ESP32-S3; nenhum hardware precisa estar conectado para compilar. Isto é, baixando o projeto, editando o código e só assim, rodar o comando de compilação (idf.py build) para ver se não há erros de sintaxe ou bibliotecas faltando, mesmo sem ter o componente em mãos.
+- Projeto preparado para ESP-IDF 6.x e alvo ESP32-S3.
+- O Component Manager obtém os componentes BMI160 e VL53L0X descritos no
+  manifesto.
+- O binário de aplicação é `build/asapbot_firmware.bin`.
+- Compilar não grava a placa. A gravação é uma ação separada, por exemplo com
+  `idf.py -p COMx flash monitor`, substituindo `COMx` pela porta serial correta.
 
-No terminal ESP-IDF, a partir desta pasta:
+## Pinagem física confirmada
 
-```text
-idf.py set-target esp32s3
-idf.py build
-```
+Os números abaixo seguem `datasheety/Pinos ESP32.txt`.
 
-O Component Manager baixa os componentes BMI160 e VL53L0X na primeira
-configuração. O `.bin` gerado fica em `build/asapbot_firmware.bin`.
-Para gravar, conecte a placa e use `idf.py -p COMx flash monitor`, substituindo
-`COMx` pela porta correta. A **gravação é uma ação separada** da compilação.
-
-## Funcionamento
-
-1. A inicialização mantém `STBY` do TB6612 em nível baixo, configura os
-   encoders e inicializa o BMI160 e os dois ToF. O ToF dianteiro recebe o
-   endereço `0x30`; o traseiro permanece em `0x29`. Cada sensor precisa de
-   uma linha XSHUT independente.
-2. O scanner do 28BYJ-48 percorre a faixa angular configurada. Cada leitura
-   ToF válida é compensada com a pose estimada naquele instante e adicionada
-   a uma nuvem local em coordenadas globais.
-3. A tarefa de percepção ajusta as paredes esquerda e direita por TLS,
-   calcula erro lateral e de rumo e estima curvatura em bins à frente.
-4. A tarefa da IMU lê gyro e acelerômetro a 100 Hz. O EKF de quatro estados
-   prevê pose e bias Z do gyro com encoder/IMU, corrige a pose com distâncias
-   ToF às paredes e rejeita inovações inconsistentes pelo teste de Mahalanobis.
-5. Na primeira volta, o firmware guarda em RAM pontos da linha central. Ao
-   fechar a volta, calcula curvatura e um perfil cíclico de velocidade com
-   limites de aderência, aceleração e frenagem. O controle local continua
-   limitando a velocidade por obstáculos e pela varredura visível.
-6. O controlador de Lyapunov calcula a velocidade angular; a cinemática
-   diferencial gera as referências das rodas, atendidas por controladores PID
-   com discretização Tustin, feedforward por roda, saturação e anti-windup.
-7. As interrupções dos canais A/B dos encoders contam transições em
-   quadratura. O supervisor preserva parada por emergência, impacto,
-   obstáculos, falha ou dados desatualizados.
-8. A telemetria serial mostra pose/EKF, bias estimado, erros de trajetória, ângulo do
-   scanner, leituras dos sensores e contadores dos encoders.
-
-### Tarefas e núcleos
-
-| Tarefa | Frequência | Núcleo |
-| --- | ---: | ---: |
-| IMU | 100 Hz | 1 |
-| Controle, odometria e EKF | 100 Hz | 1 |
-| Leitura dos ToF e ajuste TLS | 100 Hz (polling; sensores a cada 25 ms) | 0 |
-| Scanner do motor de passo | passo a cada 3 ms | 0 |
-| Telemetria | 5 Hz | 0 |
-
-O mapa de tarefas é um ponto de partida. A utilização de dois núcleos, por si
-só, não comprova desempenho em tempo real. É preciso medir atrasos, pilhas e atualização
-dos sensores na placa antes de liberar o movimento.
-
-## Valores de referência
-
-Concentre os ajustes de montagem e calibração em
-[`main/robot_config.h`](main/robot_config.h). Não é necessário alterar a lógica
-para calibrar os valores abaixo. Visto que, toda a matemática foi pensada com o intuito de que precisa somente ajustar os valores.
-
-| Grupo | Referências para ajustar |
+| Componente | GPIO ESP32-S3 |
 | --- | --- |
-| Placa/ligações | GPIOs de I2C, encoders, TB6612, ULN2003, XSHUT e botão de emergência |
-| Rodas | diâmetro, distância entre rodas, linhas do encoder, relação do redutor e sinais A/B |
-| Motores DC | velocidade máxima, limites PWM, ganhos PID, deadzone e `K_ESC` por roda |
-| Navegação | bias inicial/ruído do gyro, covariâncias do EKF, limiar Mahalanobis, parâmetros TLS e geometria dos ToF |
-| Trajetória | limites de aceleração/frenagem, margem lateral, atrito, ganhos de Lyapunov, capacidade e fechamento do mapa |
-| BMI160 | endereço I2C, sinais dos eixos, bias Z e limiar de impacto |
-| Scanner | passos por volta, limite de varredura e ordem/sinais das bobinas |
-| ToF | endereços, orientação dos sensores, faixa e temporização |
+| TB6612 roda esquerda: PWMA / AIN1 / AIN2 | 1 / 2 / 42 |
+| TB6612 roda direita: PWMB / BIN1 / BIN2 | 48 / 47 / 21 |
+| Encoder roda esquerda: A / B | 4 / 5 |
+| Encoder roda direita: A / B | 6 / 7 |
+| BMI160: SDA / SCL | 10 / 9 |
+| VL53L0X frontal: SDA / SCL | 10 / 9 |
+| VL53L0X traseiro: SDA / SCL | 13 / 12 |
+| SG5010: sinal PWM | 15 |
+| Encoder da cabeça: A / B | 40 / 39 |
 
-Os valores que vieram do simulador — por exemplo, roda de 43 mm e entre-eixos
-de 80 mm — são apenas valores iniciais; confirme-os na montagem. “32 traços”
-foi representado como 32 linhas por volta do eixo do encoder, decodificadas em
-quadratura x4. Se os 32 traços se referirem à roda após a redução, deixe a
-relação em 1; se o encoder estiver no eixo do motor antes da caixa de redução,
-preencha a relação motor/roda medida. Confirme a contagem girando a roda uma
-volta e comparando o contador serial.
+O BMI160 e o ToF frontal compartilham o barramento I2C em GPIO 9/10. O ToF
+traseiro usa o outro controlador I2C em GPIO 12/13; assim, os dois VL53L0X podem
+permanecer no endereço padrão `0x29`. O firmware não usa os pinos GPIO1 dos
+ToFs nem os pinos de interrupção do BMI160.
 
-As orientações dos sensores começam como 0° para o ToF dianteiro e 180° para o
-traseiro, ambos presos à mesma cabeça. Se a montagem for diferente, ajuste
-`TOF_FRONT_MOUNT_ANGLE_DEG` e `TOF_REAR_MOUNT_ANGLE_DEG`. A projeção supõe que o
-eixo de rotação fica aproximadamente no centro do robô; offsets grandes exigem
-medir a posição dos sensores e corrigir a geometria.
+O `STBY` do TB6612 tem corte físico externo, conforme informado, e não é
+controlado por um GPIO do ESP32. `ROBOT_ESTOP_ENABLE` fica em `0`, pois não há
+entrada de emergência indicada na pinagem. O corte externo precisa interromper
+fisicamente `STBY` ou a alimentação do driver e deve ser testado antes de
+qualquer ensaio com rodas no chão.
 
-A compensação do movimento usa a pose EKF mais recente em cada amostra. Os
-pontos ToF para percepção local continuam em uma janela de 6 s. Separadamente,
-a linha central é amostrada ao longo de uma volta e mantida em RAM; o primeiro
-percurso usa o preview local, e o perfil cíclico aprendido fica disponível até
-o próximo reboot. A correção de fechamento distribui o erro de posição da volta
-ao longo dos pontos mapeados. A curvatura é aproximada por diferenças finitas
-em pontos consecutivos após a suavização; não é ajustada uma spline
-interpoladora global.
+## Sequência de inicialização implementada
 
-A malha das rodas usa PID discreto Tustin (integral trapezoidal e derivada
-filtrada) e o feedforward estático do manuscrito, `Dmin + |v|/K_ESC`, com
-parâmetros independentes por roda. O modelo elétrico do motor CC não é simulado
-em tempo real nem há malha de corrente, o TB6612FNG não mede corrente, e a
-referência prática do manuscrito para o firmware é a inversão estática
-identificada por `Dmin` e `K_ESC`.
+1. PWM das rodas inicia em zero; encoders A/B são configurados sem pulsos de
+   movimento para as rodas.
+2. O SG5010 recebe o comando central. **A cabeça precisa estar centralizada
+   manualmente antes de ligar**; o encoder incremental não sabe sua posição
+   absoluta após desligar.
+3. BMI160 e ToFs são inicializados. O firmware tenta obter cinco leituras ToF
+   válidas de cada sensor e registra a mediana. Sem o ToF frontal válido, a
+   movimentação das rodas permanece bloqueada. Se o traseiro falhar, o modo
+   degradado limita a velocidade a `0.03 m/s`.
+4. Com robô e cabeça parados, o firmware estima os biases X/Y/Z do giroscópio por
+   aproximadamente 3 segundos. Se detectar movimento ou dispersão excessiva,
+   repete a coleta até três vezes; se não estabilizar, aborta a inicialização
+   mantendo as rodas paradas. A navegação usa o bias Z para a estimativa de yaw.
+5. A cabeça faz uma varredura inicial de ±45°. O encoder da saída do servo
+   verifica se ela alcança as posições comandadas; falha de acompanhamento
+   mantém a tração bloqueada.
+6. Durante a navegação, a cabeça oscila ±20° e faz varreduras até ±80° em baixa
+   velocidade ou periodicamente. Leituras ToF inválidas são descartadas.
+7. O controle local mantém o robô entre paredes e limita velocidade por
+   obstáculos; o EKF combina encoder/IMU e correções ToF. O mapa completo de
+   uma volta e seu perfil cíclico continuam armazenados apenas em RAM.
+   A telemetria também informa o estado atual. Inclinação persistente, impacto
+   detectado pelo acelerômetro, rotação inesperada, falha de saída PWM e
+   ausência/inversão persistente de pulsos dos encoders das rodas param a
+   tração e registram falha. A cabeça para e bloqueia a tração se o encoder
+   incremental deixar de acompanhar a posição comandada.
+8. Em uma aproximação frontal de até `0.30 m`, o firmware para, mede os setores
+   laterais com três amostras medianizadas e procura uma saída única. Se houver
+   um lado claramente livre, gira 90° no próprio eixo usando o yaw do BMI160,
+   recentraliza a cabeça, descarta a nuvem antiga e só retoma após reencontrar
+   as duas paredes. Sem saída única ou sem reencontrar o corredor em 8 segundos,
+   permanece parado.
 
-O mapa completo do percurso é aprendido em uma volta em execução; não é salvo
-na flash. Os pontos ordenados pela odometria recebem uma suavização periódica
-de B-spline cúbica, e a curvatura é aproximada por diferenças finitas.
+   O teste de movimento dos encoders das rodas no boot foi omitido para não
+   deslocar o robô; a supervisão começa quando a navegação comanda movimento.
+   Uma falha do ToF frontal bloqueia a tração porque o traseiro, montado em
+   sentido oposto e limitado a ±80° de varredura, não observa a direção frontal.
+   Falha apenas do ToF traseiro habilita velocidade reduzida.
 
-O manuscrito apresenta a passada retrógrada com um sinal que não corresponde
-à equação de Torricelli. O código usa o limite físico correto,
-`v_i = sqrt(v_(i+1)^2 + 2*a_brake*ds)`, e executa passadas cíclicas para
-respeitar a continuidade entre o fim e o início do circuito. O instante da
-leitura do VL53L0X é aproximado pelo instante em que o firmware obtém o dado
-pronto; a latência de integração do sensor deve ser medida na montagem.
+## Valores conhecidos e hipóteses
 
-## Limitações de montagem que precisam ser resolvidas
+- Rodas: diâmetro de 60 mm; distância entre centros de 110 mm.
+- Encoders das rodas: 32 linhas por volta do eixo do motor, decodificação em
+  quadratura x4; conforme informado, cada volta do motor corresponde a 23
+  voltas da roda. Isso equivale a aproximadamente 5,6 contagens por volta da
+  roda e limita bastante a resolução da odometria. A velocidade usa o intervalo
+  entre pulsos para evitar os picos da amostragem de 10 ms, mas ainda é quantizada
+  e precisa ser confirmada na pista.
+- Encoder da cabeça: 898 linhas por volta do eixo de saída do servo, quadratura
+  x4, sinais informados como 3,3 V.
+- BMI160: endereço `0x69`.
+- SG5010: datasheet informa curso de 180° e alimentação entre 4,8 e 6,6 V. O
+  PWM de 50 Hz, pulso central de 1500 µs e faixa de 1000–2000 µs são valores
+  iniciais usuais, não especificados no datasheet fornecido. O movimento é
+  limitado por software a ±80°; verifique os limites mecânicos da montagem.
+- Encoder das rodas também foi informado como 3,3 V. Confirme GND comum e não
+  conecte sinais de 5 V diretamente aos GPIOs.
+- A cabeça é inicializada com ângulo relativo zero, assumindo centralização
+  manual. Não há fim de curso na ligação final.
 
-- Os GPIOs são provisórios. Confirme cada pino no modelo exato da placa
-  ESP32-S3; alguns módulos reservam pinos para flash, PSRAM, USB ou periféricos.
-- **Os pinos da cabeça não têm encoder nem chave de fim de curso até o momento.** O zero do
-  scanner é assumido, desligue a alimentação, posicione a cabeça no centro
-  mecânico antes de cada partida e confirme que o limite configurado não
-  força o mecanismo contra uma parede/cabo. Sem referência física de posição,
-  passos perdidos não são detectados e o ângulo estimado pode divergir.
-- Os canais A/B devem ser sinais de no máximo 3,3 V. Se o encoder emitir 5 V,
-  use adaptação de nível antes de conectar à ESP32.
-- Use a fonte apropriada para motores, scanner e ESP32; una os GNDs. Não
-  alimente motores pelas GPIOs nem pelo regulador 3,3 V da placa. Confirme a
-  tensão do conjunto do 28BYJ-48/ULN2003.
-- O botão de emergência é previsto como contato normalmente fechado entre
-  `GPIO_ESTOP` e GND: fechado = operação permitida; aberto = motores parados.
-  Instale e teste o botão antes de habilitar o TB6612.
-- Os dois VL53L0X iniciam em `0x29` e `0x30`, respectivamente; confirme que as placas expõem XSHUT e que
-  cada linha está conectada ao GPIO indicado. Use pull-ups I2C externos
-  apropriados.
-- Calibre o bias do gyro com o robô parado, confirme o sentido dos motores e
-  dos encoders e ajuste os ganhos do PI em bancada com as rodas suspensas.
+## O que os datasheets não resolvem
 
-## Sequência segura para colocar em movimento
+O modelo RK 370CA-15370 e a relação informada entre motor e roda permitem
+converter contagens em distância nominal, mas não determinam a relação
+PWM–velocidade sob a carga, bateria e atrito reais. `Dmin`, `K_ESC` e ganhos
+PID permanecem valores de partida; os valores finais exigem ensaio controlado
+com as rodas suspensas.
+Por isso, a rampa de velocidade não garante por si só uma velocidade física
+segura. O TB6612FNG também não fornece ao firmware um sinal de diagnóstico de
+falha, e não há medição de tensão da bateria na pinagem.
 
-1. Complete as ligações e preencha os GPIOs e medidas reais em
-   `main/robot_config.h`.
-2. Compile. Ligue a placa com as rodas no ar e mantenha
-   `ROBOT_MOTOR_ENABLE` em `0`.
-3. Confirme o log serial, endereços/leitura dos sensores, orientação da IMU,
-   contagem e sentido dos encoders, varredura e limites mecânicos da cabeça.
-4. Teste o botão de emergência; depois calibre velocidades e PI com potência
-   limitada e supervisão. *ATENÇÃO:* Essa é a parte mais complicada e que exige um pouco de atenção
-5. Somente quando a fiação, paradas, mecânica e calibrações estiverem validadas,
-   altere `ROBOT_MOTOR_ENABLE` para `1`, recompile e faça testes controlados.
+O teste automático de pulsos das rodas foi omitido para evitar movimento
+inesperado durante o boot. As falhas de encoder das rodas precisam ser
+verificadas em bancada antes de habilitar a tração. O bias do gyro é estimado
+automaticamente; isso não calibra os motores, a geometria, a posição do ToF nem
+o centro mecânico do servo.
 
-Não existe uma compilação ou um único conjunto de valores que substitua esses
-testes. O controle atual é um ponto de partida.
+## Limites da estratégia implementada
+
+O percurso informado é tratado como um único circuito fechado, sem rotas
+alternativas: em cada parede frontal próxima, a cabeça mede esquerda/direita e
+o robô escolhe uma saída claramente mais livre para fazer uma curva de 90°.
+Se ambos os lados parecerem igualmente livres (ou igualmente bloqueados), ele
+para em vez de adivinhar. O firmware não reconhece o quadriculado de chegada;
+conforme solicitado, continua rodando até a parada física/manual.
+
+O robô mede 13 × 11 cm; uma rotação no próprio eixo varre aproximadamente uma
+diagonal de 17 cm. A largura livre real dos corredores não foi informada nem
+pode ser inferida com segurança da foto. Verifique que há folga para o giro e
+faça o primeiro ensaio supervisionado, com o corte físico acessível. Os limiares
+de `0.30 m` para iniciar a varredura e `0.20 m` para considerar uma saída livre
+são referências configuráveis, não validação mecânica da pista.
+
+Não há entrada de tensão da bateria nem sinal de diagnóstico do TB6612 na
+pinagem atual; essas falhas não podem ser verificadas pelo firmware. O detector
+de impacto usa a variação do módulo da aceleração em relação à gravidade e é
+uma proteção heurística, não um sensor de colisão certificado.
+
+## Antes da primeira partida autônoma
+
+1. Verifique a pinagem real e teste o corte físico do `STBY`.
+2. Alimente motores e servo por fontes apropriadas, com GND comum; não use os
+   GPIOs ou o regulador da placa para alimentar cargas.
+3. Faça a primeira partida em uma área livre, com o robô supervisionado e o
+   corte físico acessível. A tração inicia sozinha quando as verificações de
+   sensores passam; não há autoteste de movimento das rodas.
+
+Os valores de deadzone, `K_ESC` e PID são referências nominais, não calibradas
+automaticamente. O bias do giroscópio é estimado no boot, mas isso não estima a
+relação PWM–velocidade, a geometria ou o centro mecânico do servo. O firmware é
+um ponto de partida para seguir uma pista/corredor; não garante evitar colisões
+nem é um sistema certificado de segurança.
