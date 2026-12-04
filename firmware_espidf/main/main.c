@@ -416,7 +416,7 @@ static float encoder_counts_per_wheel_revolution(void)
 {
     return ENCODER_LINES_PER_MOTOR_REV
         * ENCODER_COUNTS_PER_LINE_REVOLUTION
-        / ENCODER_WHEEL_REV_PER_MOTOR_REV;
+        * ENCODER_MOTOR_REV_PER_WHEEL_REV;
 }
 
 static nav_pose_t pose_snapshot(void)
@@ -2496,7 +2496,7 @@ static bool robot_parameters_valid(void)
         && ROBOT_BODY_LENGTH_M > 0.0f
         && ROBOT_CONTROL_PERIOD_MS > 0
         && ENCODER_LINES_PER_MOTOR_REV > 0.0f
-        && ENCODER_WHEEL_REV_PER_MOTOR_REV > 0.0f
+        && ENCODER_MOTOR_REV_PER_WHEEL_REV > 0.0f
         && ENCODER_COUNTS_PER_LINE_REVOLUTION > 0.0f
         && HEAD_ENCODER_LINES_PER_OUTPUT_REV > 0.0f
         && HEAD_ENCODER_COUNTS_PER_LINE_REVOLUTION > 0.0f

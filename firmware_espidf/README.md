@@ -92,11 +92,11 @@ qualquer ensaio com rodas no chão.
 
 - Rodas: diâmetro de 60 mm; distância entre centros de 110 mm.
 - Encoders das rodas: 32 linhas por volta do eixo do motor, decodificação em
-  quadratura x4; conforme informado, cada volta do motor corresponde a 23
-  voltas da roda. Isso equivale a aproximadamente 5,6 contagens por volta da
-  roda e limita bastante a resolução da odometria. A velocidade usa o intervalo
-  entre pulsos para evitar os picos da amostragem de 10 ms, mas ainda é quantizada
-  e precisa ser confirmada na pista.
+  quadratura x4; conforme corrigido, são necessárias 23 voltas do motor para
+  uma volta da roda. Isso equivale nominalmente a 2.944 contagens por volta da
+  roda. A velocidade usa o intervalo entre pulsos para evitar os picos da
+  amostragem de 10 ms; a conversão final ainda depende da resolução real do
+  encoder e da relação mecânica montada.
 - Encoder da cabeça: 898 linhas por volta do eixo de saída do servo, quadratura
   x4, sinais informados como 3,3 V.
 - BMI160: endereço `0x69`.
