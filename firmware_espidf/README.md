@@ -76,11 +76,17 @@ qualquer ensaio com rodas no chão.
    tração e registram falha. A cabeça para e bloqueia a tração se o encoder
    incremental deixar de acompanhar a posição comandada.
 8. Em uma aproximação frontal de até `0.30 m`, o firmware para, mede os setores
-   laterais com três amostras medianizadas e procura uma saída única. Se houver
-   um lado claramente livre, gira 90° no próprio eixo usando o yaw do BMI160,
-   recentraliza a cabeça, descarta a nuvem antiga e só retoma após reencontrar
-   as duas paredes. Sem saída única ou sem reencontrar o corredor em 8 segundos,
-   permanece parado.
+   laterais com três amostras medianizadas e escolhe o lado com maior distância
+   livre que também exceda a largura do robô com margem. Gira 90° no próprio
+   eixo usando o yaw do BMI160, recentraliza a cabeça, descarta a nuvem antiga
+   e só retoma após reencontrar as duas paredes.
+9. Se o seguimento de paredes perder validade ou exceder os erros de posição/
+   orientação por 1,5 s, a rota reserva segue os comprimentos retos medidos,
+   usa odometria dos encoders e yaw da IMU para executar os giros de 90°, e
+   limita a velocidade a `0.03 m/s`. A reserva para se não conseguir localizar
+   o robô no trajeto, se o erro lateral ultrapassar `0.45 m`, se faltar IMU/ToF
+   frontal ou se houver falha de encoder/motor. Na última distância medida,
+   para as rodas.
 
    O teste de movimento dos encoders das rodas no boot foi omitido para não
    deslocar o robô; a supervisão começa quando a navegação comanda movimento.
@@ -126,21 +132,32 @@ verificadas em bancada antes de habilitar a tração. O bias do gyro é estimado
 automaticamente; isso não calibra os motores, a geometria, a posição do ToF nem
 o centro mecânico do servo.
 
-## Limites da estratégia implementada
+## Rota reserva e limites da estratégia
 
-O percurso informado é tratado como um único circuito fechado, sem rotas
-alternativas: em cada parede frontal próxima, a cabeça mede esquerda/direita e
-o robô escolhe uma saída claramente mais livre para fazer uma curva de 90°.
-Se ambos os lados parecerem igualmente livres (ou igualmente bloqueados), ele
-para em vez de adivinhar. O firmware não reconhece o quadriculado de chegada;
-conforme solicitado, continua rodando até a parada física/manual.
+O modo principal centraliza entre paredes e, nas curvas, escolhe a maior
+distância lateral que passe o limite mínimo. Se esse seguimento se perder por
+tempo persistente, o modo reserva usa a sequência de trechos retos confirmada
+para o caminho central. O mapa começa em `(0,0)`, com norte em `+Y`; o robô
+parte apontado para norte e o primeiro segmento segue ao norte:
+
+`176,5; 57; 175; 57,5; 57,5; 59; 57,5; 89; 87; 57; 116; 118; 57,5; 118; 57; 118 cm.`
+
+Após cada trecho, exceto o último, a sequência de giros é:
+`esquerda, esquerda, direita, direita, direita, esquerda, esquerda, esquerda,`
+`direita, direita, direita, esquerda, esquerda, direita, direita.`
+
+As distâncias são em centímetros. O `29,5 cm` foi entendido como
+largura da abertura de chegada, não como segmento do caminho. A rota reserva
+termina e para na extremidade do último segmento medido.
 
 O robô mede 13 × 11 cm; uma rotação no próprio eixo varre aproximadamente uma
-diagonal de 17 cm. A largura livre real dos corredores não foi informada nem
-pode ser inferida com segurança da foto. Verifique que há folga para o giro e
-faça o primeiro ensaio supervisionado, com o corte físico acessível. Os limiares
-de `0.30 m` para iniciar a varredura e `0.20 m` para considerar uma saída livre
-são referências configuráveis, não validação mecânica da pista.
+diagonal de 17 cm. As dimensões e medidas são fornecidas pelo usuário, mas
+trajeto e controle ainda não foram testados fisicamente. O limite de `0.30 m`
+inicia a varredura de curva e `0.20 m` é a folga mínima para considerar uma
+saída; ambos são configuráveis. A rota reserva ainda depende de escala correta
+dos encoders, da IMU e de partida na posição/orientação indicadas. Em caso de
+erro de localização maior que o limite, o firmware para em vez de adivinhar.
+Faça o primeiro ensaio supervisionado e mantenha o corte físico acessível.
 
 Não há entrada de tensão da bateria nem sinal de diagnóstico do TB6612 na
 pinagem atual; essas falhas não podem ser verificadas pelo firmware. O detector

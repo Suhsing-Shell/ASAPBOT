@@ -51,6 +51,7 @@ typedef enum {
     ROBOT_STATE_START_RAMP,
     ROBOT_STATE_ADVANCING,
     ROBOT_STATE_TURNING,
+    ROBOT_STATE_ROUTE_FALLBACK,
     ROBOT_STATE_CORNER_SCAN,
     ROBOT_STATE_CORNER_VALIDATE,
     ROBOT_STATE_REDUCING,
@@ -138,6 +139,40 @@ typedef struct {
     int64_t last_pulse_us;
     float filtered_speed_m_s;
 } wheel_speed_estimator_t;
+
+typedef struct {
+    float length_m;
+    int turn_after;
+} route_leg_definition_t;
+
+typedef struct {
+    nav_point_t start;
+    nav_point_t end;
+    float heading_rad;
+    float length_m;
+    int turn_after;
+} route_leg_t;
+
+#define ROUTE_LEG_COUNT 16U
+
+static const route_leg_definition_t s_route_definition[ROUTE_LEG_COUNT] = {
+    {1.765f,  1},
+    {0.570f,  1},
+    {1.750f, -1},
+    {0.575f, -1},
+    {0.575f, -1},
+    {0.590f,  1},
+    {0.575f,  1},
+    {0.890f,  1},
+    {0.870f, -1},
+    {0.570f, -1},
+    {1.160f, -1},
+    {1.180f,  1},
+    {0.575f,  1},
+    {1.180f, -1},
+    {0.570f, -1},
+    {1.180f,  0},
+};
 
 static const encoder_config_t s_encoder_config[ENCODER_COUNT] = {
     [ENCODER_LEFT] = {
@@ -248,6 +283,8 @@ static const char *robot_state_name(robot_state_t state)
         return "AVANCANDO";
     case ROBOT_STATE_TURNING:
         return "CURVANDO";
+    case ROBOT_STATE_ROUTE_FALLBACK:
+        return "ROTA_RESERVA";
     case ROBOT_STATE_CORNER_SCAN:
         return "VARREDURA_CURVA";
     case ROBOT_STATE_CORNER_VALIDATE:
@@ -410,6 +447,98 @@ static int corner_select_turn_direction(
         return scan->left_clearance_m > scan->right_clearance_m ? 1 : -1;
     }
     return 0;
+}
+
+static bool route_build(route_leg_t *legs, const nav_pose_t *start_pose)
+{
+    if (legs == NULL || start_pose == NULL) {
+        return false;
+    }
+
+    nav_point_t position = {
+        .x_m = start_pose->x_m,
+        .y_m = start_pose->y_m,
+    };
+    float heading = start_pose->theta_rad;
+    for (size_t i = 0; i < ROUTE_LEG_COUNT; ++i) {
+        const route_leg_definition_t *definition = &s_route_definition[i];
+        if (!isfinite(definition->length_m) || definition->length_m <= 0.0f
+            || (definition->turn_after < -1
+                || definition->turn_after > 1)) {
+            return false;
+        }
+
+        legs[i].start = position;
+        legs[i].heading_rad = heading;
+        legs[i].length_m = definition->length_m;
+        legs[i].turn_after = definition->turn_after;
+        position.x_m += definition->length_m * cosf(heading);
+        position.y_m += definition->length_m * sinf(heading);
+        legs[i].end = position;
+        heading = nav_wrap_angle(
+            heading + definition->turn_after * PI_F * 0.5f
+        );
+    }
+    return true;
+}
+
+static bool route_find_nearest_leg(const route_leg_t *legs,
+                                   const nav_pose_t *pose,
+                                   size_t *leg_index,
+                                   float *along_fraction,
+                                   float *cross_track_m)
+{
+    if (legs == NULL || pose == NULL || leg_index == NULL
+        || along_fraction == NULL || cross_track_m == NULL) {
+        return false;
+    }
+
+    float best_distance_squared = INFINITY;
+    size_t best_index = 0;
+    float best_fraction = 0.0f;
+    for (size_t i = 0; i < ROUTE_LEG_COUNT; ++i) {
+        const float dx = legs[i].end.x_m - legs[i].start.x_m;
+        const float dy = legs[i].end.y_m - legs[i].start.y_m;
+        const float length_squared = dx * dx + dy * dy;
+        if (length_squared <= 0.0f) {
+            continue;
+        }
+
+        const float from_start_x = pose->x_m - legs[i].start.x_m;
+        const float from_start_y = pose->y_m - legs[i].start.y_m;
+        const float fraction = fminf(
+            fmaxf((from_start_x * dx + from_start_y * dy)
+                      / length_squared,
+                  0.0f),
+            1.0f
+        );
+        const float error_x = from_start_x - fraction * dx;
+        const float error_y = from_start_y - fraction * dy;
+        const float distance_squared =
+            error_x * error_x + error_y * error_y;
+        if (distance_squared < best_distance_squared) {
+            best_distance_squared = distance_squared;
+            best_index = i;
+            best_fraction = fraction;
+        }
+    }
+
+    if (!isfinite(best_distance_squared)) {
+        return false;
+    }
+    *leg_index = best_index;
+    *along_fraction = best_fraction;
+    *cross_track_m = sqrtf(best_distance_squared);
+    return true;
+}
+
+static float route_leg_cross_track(const route_leg_t *leg,
+                                   const nav_pose_t *pose)
+{
+    const float dx = pose->x_m - leg->start.x_m;
+    const float dy = pose->y_m - leg->start.y_m;
+    return -sinf(leg->heading_rad) * dx
+        + cosf(leg->heading_rad) * dy;
 }
 
 static float encoder_counts_per_wheel_revolution(void)
@@ -1768,6 +1897,25 @@ static void control_task(void *arg)
     int64_t corner_turn_started_us = 0;
     int64_t corner_turn_stable_since_us = 0;
     int64_t corner_reacquire_started_us = 0;
+    int64_t navigation_error_since_us = 0;
+    route_leg_t fallback_route[ROUTE_LEG_COUNT] = {0};
+    bool route_fallback_active = false;
+    bool route_fallback_initialized = false;
+    bool route_fallback_localization_failed = false;
+    bool route_fallback_turning = false;
+    bool route_fallback_finished = false;
+    size_t route_fallback_leg = 0;
+    float route_fallback_turn_target_rad = 0.0f;
+    int64_t route_fallback_turn_started_us = 0;
+    int64_t route_fallback_turn_stable_since_us = 0;
+
+    if (!route_build(fallback_route, &pose)) {
+        ESP_LOGE(TAG, "Configured fallback route is invalid");
+        robot_state_set(ROBOT_STATE_FAULT);
+        motor_stop();
+        vTaskDelete(NULL);
+        return;
+    }
 
     for (;;) {
         imu_sample_t imu = {0};
@@ -1957,6 +2105,70 @@ static void control_task(void *arg)
         const bool navigation_fresh = have_sensors
             && sensors.navigation_valid;
 
+        const bool navigation_error =
+            !navigation_fresh
+            || !isfinite(sensors.lateral_error_m)
+            || !isfinite(sensors.heading_error_rad)
+            || fabsf(sensors.lateral_error_m)
+                > ROUTE_FALLBACK_MAX_LATERAL_ERROR_M
+            || fabsf(sensors.heading_error_rad)
+                > ROUTE_FALLBACK_MAX_HEADING_ERROR_RAD;
+        if (!route_fallback_active
+            && corner_phase == CORNER_PHASE_FOLLOWING
+            && s_initial_scan_complete
+            && imu_fresh && forward_fresh
+            && !sensors.fault) {
+            if (navigation_error) {
+                if (navigation_error_since_us == 0) {
+                    navigation_error_since_us = now_us;
+                } else if (now_us - navigation_error_since_us
+                           >= (int64_t)ROUTE_FALLBACK_NAV_ERROR_MS * 1000) {
+                    route_fallback_active = true;
+                }
+            } else {
+                navigation_error_since_us = 0;
+            }
+        } else if (!navigation_error) {
+            navigation_error_since_us = 0;
+        }
+
+        if (!route_fallback_active
+            && corner_phase == CORNER_PHASE_BLOCKED
+            && imu_fresh && forward_fresh
+            && sensors.forward_range_m > TOF_STOP_DISTANCE_M
+            && !sensors.fault) {
+            route_fallback_active = true;
+        }
+
+        if (route_fallback_active && !route_fallback_initialized
+            && !route_fallback_localization_failed) {
+            float route_fraction = 0.0f;
+            float route_cross_track_m = INFINITY;
+            if (route_find_nearest_leg(
+                    fallback_route, &pose, &route_fallback_leg,
+                    &route_fraction, &route_cross_track_m)
+                && route_cross_track_m
+                    <= ROUTE_FALLBACK_MAX_CROSS_TRACK_M) {
+                route_fallback_initialized = true;
+                route_fallback_turning = false;
+                route_fallback_finished = false;
+                previous_linear_speed = 0.0f;
+                ESP_LOGW(TAG,
+                         "Switching to measured-route fallback at leg %u/%u "
+                         "(progress %.0f%%, offset %.2f m)",
+                         (unsigned)(route_fallback_leg + 1U),
+                         (unsigned)ROUTE_LEG_COUNT,
+                         route_fraction * 100.0f, route_cross_track_m);
+            } else {
+                ESP_LOGE(TAG,
+                         "Cannot locate robot on measured route; "
+                         "remaining stopped");
+                route_fallback_localization_failed = true;
+            }
+            head_hold_center_set(true);
+            corner_phase = CORNER_PHASE_FOLLOWING;
+        }
+
         if (imu_fresh && imu.impact) {
             if (!safety_fault_latched) {
                 ESP_LOGE(TAG,
@@ -2008,6 +2220,237 @@ static void control_task(void *arg)
             motor_stop();
             if (!estop_was_active) {
                 ESP_LOGW(TAG, "Emergency stop active; drive outputs stopped");
+            }
+        } else if (route_fallback_active) {
+            robot_state_set(ROBOT_STATE_ROUTE_FALLBACK);
+            if (!route_fallback_initialized
+                || route_fallback_localization_failed
+                || route_fallback_finished
+                || !imu_fresh || !forward_fresh
+                || fabsf(head_angle_rad())
+                    > HEAD_ENCODER_ERROR_TOLERANCE_DEG * RAD_PER_DEG) {
+                s_current_linear_speed_m_s = 0.0f;
+                s_commanded_angular_speed_rad_s = 0.0f;
+                previous_wheel_targets[0] = 0.0f;
+                previous_wheel_targets[1] = 0.0f;
+                motor_stop();
+            } else if (sensors.forward_range_m <= TOF_STOP_DISTANCE_M) {
+                ESP_LOGE(TAG,
+                         "Measured-route fallback reached critical front "
+                         "clearance; stopping");
+                route_fallback_localization_failed = true;
+                s_current_linear_speed_m_s = 0.0f;
+                s_commanded_angular_speed_rad_s = 0.0f;
+                previous_wheel_targets[0] = 0.0f;
+                previous_wheel_targets[1] = 0.0f;
+                motor_stop();
+            } else if (route_fallback_turning) {
+                const float heading_error = nav_wrap_angle(
+                    route_fallback_turn_target_rad - pose.theta_rad
+                );
+                const bool heading_settled =
+                    fabsf(heading_error)
+                        <= ROUTE_FALLBACK_TURN_TOLERANCE_DEG * RAD_PER_DEG
+                    && fabsf(imu.gyro_z_rad_s)
+                        <= ROUTE_FALLBACK_TURN_RATE_TOLERANCE_RAD_S;
+                float angular_speed = 0.0f;
+                if (heading_settled) {
+                    if (route_fallback_turn_stable_since_us == 0) {
+                        route_fallback_turn_stable_since_us = now_us;
+                    } else if (now_us - route_fallback_turn_stable_since_us
+                               >= (int64_t)
+                                   ROUTE_FALLBACK_TURN_STABLE_MS * 1000) {
+                        route_fallback_turning = false;
+                        route_fallback_turn_stable_since_us = 0;
+                        ++route_fallback_leg;
+                        previous_linear_speed = 0.0f;
+                        wheel_controller_reset(&left_controller);
+                        wheel_controller_reset(&right_controller);
+                        s_commanded_angular_speed_rad_s = 0.0f;
+                        previous_wheel_targets[0] = 0.0f;
+                        previous_wheel_targets[1] = 0.0f;
+                        motor_stop();
+                        ESP_LOGI(TAG,
+                                 "Measured route turn complete; next leg %u/%u",
+                                 (unsigned)(route_fallback_leg + 1U),
+                                 (unsigned)ROUTE_LEG_COUNT);
+                    }
+                } else {
+                    route_fallback_turn_stable_since_us = 0;
+                    if (now_us - route_fallback_turn_started_us
+                        >= (int64_t)
+                            ROUTE_FALLBACK_TURN_TIMEOUT_MS * 1000) {
+                        ESP_LOGE(TAG,
+                                 "Measured-route turn timed out; stopping");
+                        route_fallback_localization_failed = true;
+                    } else {
+                        angular_speed = fminf(
+                            fmaxf(ROUTE_FALLBACK_TURN_KP * heading_error
+                                      - ROUTE_FALLBACK_TURN_KD
+                                          * imu.gyro_z_rad_s,
+                                  -ROUTE_FALLBACK_TURN_MAX_RAD_S),
+                            ROUTE_FALLBACK_TURN_MAX_RAD_S
+                        );
+                    }
+                }
+
+                s_current_linear_speed_m_s = 0.0f;
+                if (route_fallback_turning) {
+                    const float left_target =
+                        -angular_speed * WHEEL_BASE_M * 0.5f;
+                    const float right_target =
+                        angular_speed * WHEEL_BASE_M * 0.5f;
+                    s_commanded_angular_speed_rad_s = angular_speed;
+                    previous_wheel_targets[0] = left_target;
+                    previous_wheel_targets[1] = right_target;
+                    const esp_err_t left_err = set_motor_output(
+                        WHEEL_LEFT, left_target, left_speed, dt_s,
+                        &left_controller
+                    );
+                    const esp_err_t right_err = set_motor_output(
+                        WHEEL_RIGHT, right_target, right_speed, dt_s,
+                        &right_controller
+                    );
+                    if (left_err != ESP_OK || right_err != ESP_OK
+                        || motor_standby(true) != ESP_OK) {
+                        ESP_LOGE(TAG,
+                                 "Measured-route turn output failed; "
+                                 "latching drive fault");
+                        motor_output_fault_latched = true;
+                        previous_wheel_targets[0] = 0.0f;
+                        previous_wheel_targets[1] = 0.0f;
+                        s_commanded_angular_speed_rad_s = 0.0f;
+                        motor_stop();
+                    }
+                }
+            } else if (route_fallback_leg >= ROUTE_LEG_COUNT) {
+                route_fallback_finished = true;
+                ESP_LOGI(TAG,
+                         "Measured route reached its finish; motors stopped");
+                previous_wheel_targets[0] = 0.0f;
+                previous_wheel_targets[1] = 0.0f;
+                s_current_linear_speed_m_s = 0.0f;
+                s_commanded_angular_speed_rad_s = 0.0f;
+                motor_stop();
+            } else {
+                const route_leg_t *leg =
+                    &fallback_route[route_fallback_leg];
+                const float dx = pose.x_m - leg->start.x_m;
+                const float dy = pose.y_m - leg->start.y_m;
+                const float along_m =
+                    dx * cosf(leg->heading_rad)
+                    + dy * sinf(leg->heading_rad);
+                const float remaining_m = leg->length_m - along_m;
+                const float cross_track_m =
+                    route_leg_cross_track(leg, &pose);
+                if (!isfinite(remaining_m) || !isfinite(cross_track_m)
+                    || fabsf(cross_track_m)
+                        > ROUTE_FALLBACK_MAX_CROSS_TRACK_M) {
+                    ESP_LOGE(TAG,
+                             "Measured-route cross-track error %.2f m; "
+                             "stopping instead of guessing",
+                             cross_track_m);
+                    route_fallback_localization_failed = true;
+                    previous_wheel_targets[0] = 0.0f;
+                    previous_wheel_targets[1] = 0.0f;
+                    s_current_linear_speed_m_s = 0.0f;
+                    s_commanded_angular_speed_rad_s = 0.0f;
+                    motor_stop();
+                } else if (remaining_m <= ROUTE_FALLBACK_CAPTURE_RADIUS_M) {
+                    if (leg->turn_after == 0) {
+                        route_fallback_finished = true;
+                        ESP_LOGI(TAG,
+                                 "Measured route reached its finish; "
+                                 "motors stopped");
+                    } else {
+                        route_fallback_turn_target_rad = nav_wrap_angle(
+                            leg->heading_rad
+                                + leg->turn_after * PI_F * 0.5f
+                        );
+                        route_fallback_turn_started_us = now_us;
+                        route_fallback_turn_stable_since_us = 0;
+                        route_fallback_turning = true;
+                        previous_linear_speed = 0.0f;
+                        ESP_LOGI(TAG,
+                                 "Measured route: end of leg %u/%u, "
+                                 "turn %s to yaw %.3f rad",
+                                 (unsigned)(route_fallback_leg + 1U),
+                                 (unsigned)ROUTE_LEG_COUNT,
+                                 leg->turn_after > 0 ? "left" : "right",
+                                 route_fallback_turn_target_rad);
+                    }
+                    previous_wheel_targets[0] = 0.0f;
+                    previous_wheel_targets[1] = 0.0f;
+                    s_current_linear_speed_m_s = 0.0f;
+                    s_commanded_angular_speed_rad_s = 0.0f;
+                    wheel_controller_reset(&left_controller);
+                    wheel_controller_reset(&right_controller);
+                    motor_stop();
+                } else {
+                    const float heading_error = nav_wrap_angle(
+                        leg->heading_rad - pose.theta_rad
+                    );
+                    const float angular_speed = fminf(
+                        fmaxf(
+                            ROUTE_FALLBACK_HEADING_KP * heading_error
+                                - ROUTE_FALLBACK_CROSS_TRACK_KP
+                                    * cross_track_m
+                                - ROUTE_FALLBACK_TURN_KD
+                                    * imu.gyro_z_rad_s,
+                            -ROBOT_MAX_ANGULAR_SPEED_RAD_S
+                        ),
+                        ROBOT_MAX_ANGULAR_SPEED_RAD_S
+                    );
+                    float linear_speed = ROUTE_FALLBACK_SPEED_MPS;
+                    if (sensors.forward_range_m < TOF_SLOW_DISTANCE_M) {
+                        linear_speed *= fmaxf(
+                            0.25f,
+                            sensors.forward_range_m / TOF_SLOW_DISTANCE_M
+                        );
+                    }
+                    linear_speed = fminf(
+                        linear_speed,
+                        fmaxf(0.0f,
+                              previous_linear_speed
+                                  + NAV_MAX_ACCEL_M_S2 * dt_s)
+                    );
+                    previous_linear_speed = linear_speed;
+                    s_current_linear_speed_m_s = linear_speed;
+                    s_commanded_angular_speed_rad_s = angular_speed;
+                    const float left_target = fminf(
+                        fmaxf(linear_speed
+                                  - angular_speed * WHEEL_BASE_M * 0.5f,
+                              -ROBOT_MAX_LINEAR_SPEED_MPS),
+                        ROBOT_MAX_LINEAR_SPEED_MPS
+                    );
+                    const float right_target = fminf(
+                        fmaxf(linear_speed
+                                  + angular_speed * WHEEL_BASE_M * 0.5f,
+                              -ROBOT_MAX_LINEAR_SPEED_MPS),
+                        ROBOT_MAX_LINEAR_SPEED_MPS
+                    );
+                    previous_wheel_targets[0] = left_target;
+                    previous_wheel_targets[1] = right_target;
+                    const esp_err_t left_err = set_motor_output(
+                        WHEEL_LEFT, left_target, left_speed, dt_s,
+                        &left_controller
+                    );
+                    const esp_err_t right_err = set_motor_output(
+                        WHEEL_RIGHT, right_target, right_speed, dt_s,
+                        &right_controller
+                    );
+                    if (left_err != ESP_OK || right_err != ESP_OK
+                        || motor_standby(true) != ESP_OK) {
+                        ESP_LOGE(TAG,
+                                 "Measured-route drive output failed; "
+                                 "latching drive fault");
+                        motor_output_fault_latched = true;
+                        previous_wheel_targets[0] = 0.0f;
+                        previous_wheel_targets[1] = 0.0f;
+                        s_commanded_angular_speed_rad_s = 0.0f;
+                        motor_stop();
+                    }
+                }
             }
         } else if (corner_phase == CORNER_PHASE_BLOCKED) {
             robot_state_set(ROBOT_STATE_OBSTACLE_STOP);
@@ -2520,6 +2963,25 @@ static bool robot_parameters_valid(void)
         && CORNER_TURN_STABLE_MS > 0
         && CORNER_TURN_TIMEOUT_MS > 0
         && CORNER_REACQUIRE_TIMEOUT_MS > 0
+        && ROUTE_FALLBACK_NAV_ERROR_MS > 0
+        && ROUTE_FALLBACK_MAX_LATERAL_ERROR_M > 0.0f
+        && ROUTE_FALLBACK_MAX_HEADING_ERROR_RAD > 0.0f
+        && ROUTE_FALLBACK_MAX_HEADING_ERROR_RAD < PI_F
+        && ROUTE_FALLBACK_MAX_CROSS_TRACK_M > 0.0f
+        && ROUTE_FALLBACK_CAPTURE_RADIUS_M > 0.0f
+        && ROUTE_FALLBACK_SPEED_MPS > 0.0f
+        && ROUTE_FALLBACK_SPEED_MPS <= ROBOT_MAX_LINEAR_SPEED_MPS
+        && ROUTE_FALLBACK_HEADING_KP > 0.0f
+        && ROUTE_FALLBACK_CROSS_TRACK_KP > 0.0f
+        && ROUTE_FALLBACK_TURN_KP > 0.0f
+        && ROUTE_FALLBACK_TURN_KD >= 0.0f
+        && ROUTE_FALLBACK_TURN_MAX_RAD_S > 0.0f
+        && ROUTE_FALLBACK_TURN_MAX_RAD_S
+            <= ROBOT_MAX_ANGULAR_SPEED_RAD_S
+        && ROUTE_FALLBACK_TURN_TOLERANCE_DEG > 0.0f
+        && ROUTE_FALLBACK_TURN_RATE_TOLERANCE_RAD_S > 0.0f
+        && ROUTE_FALLBACK_TURN_STABLE_MS > 0
+        && ROUTE_FALLBACK_TURN_TIMEOUT_MS > 0
         && MOTOR_PWM_MAX_FRACTION > 0.0f
         && MOTOR_PWM_MAX_FRACTION <= 1.0f
         && MOTOR_LEFT_DEADZONE_FRACTION >= 0.0f
