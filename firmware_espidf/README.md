@@ -17,8 +17,12 @@ externo. As tarefas usam os dois núcleos do ESP32-S3.
 - O Component Manager obtém os componentes BMI160 e VL53L0X descritos no
   manifesto.
 - O binário de aplicação é `build/asapbot_firmware.bin`.
-- Compilar não grava a placa. A gravação é uma ação separada, por exemplo com
-  `idf.py -p COMx flash monitor`, substituindo `COMx` pela porta serial correta.
+- No terminal ESP-IDF, a partir desta pasta, compile com `idf.py build`. Para
+  gravar use `idf.py -p COMx flash`, substituindo `COMx` pela porta serial
+  correta. Para gravar e abrir o monitor serial, use
+  `idf.py -p COMx flash monitor`.
+- Compilar não grava a placa. Depois da gravação, `idf.py -p COMx monitor`
+  mostra a telemetria e os estados do firmware.
 
 ## Pinagem física confirmada
 
@@ -62,6 +66,9 @@ qualquer ensaio com rodas no chão.
    aproximadamente 3 segundos. Se detectar movimento ou dispersão excessiva,
    repete a coleta até três vezes; se não estabilizar, aborta a inicialização
    mantendo as rodas paradas. A navegação usa o bias Z para a estimativa de yaw.
+   A pose inicial do mapa é `(0,0,π/2)`: norte é o eixo `+Y` e a frente do robô
+   deve estar fisicamente alinhada ao norte convencional do desenho da pista.
+   Isso é uma referência relativa de partida, não uma leitura de bússola.
 5. A cabeça faz uma varredura inicial de ±45°. O encoder da saída do servo
    verifica se ela alcança as posições comandadas; falha de acompanhamento
    mantém a tração bloqueada.
@@ -146,9 +153,13 @@ Após cada trecho, exceto o último, a sequência de giros é:
 `esquerda, esquerda, direita, direita, direita, esquerda, esquerda, esquerda,`
 `direita, direita, direita, esquerda, esquerda, direita, direita.`
 
-As distâncias são em centímetros. O `29,5 cm` foi entendido como
-largura da abertura de chegada, não como segmento do caminho. A rota reserva
-termina e para na extremidade do último segmento medido.
+As distâncias são em centímetros. A medida `29,5 cm` foi descrita como a
+distância da parede até a entrada da abertura; ela não foi incluída como trecho
+percorrido na sequência de 16 segmentos confirmada e codificada. Se essa medida
+representar também um segmento que o centro do robô deve percorrer, a rota
+reserva precisa ser atualizada para incluí-lo. A rota reserva termina e para na
+extremidade do último segmento programado. O modo principal não reconhece o
+quadriculado de chegada e continua até a parada manual.
 
 O robô mede 13 × 11 cm; uma rotação no próprio eixo varre aproximadamente uma
 diagonal de 17 cm. As dimensões e medidas são fornecidas pelo usuário, mas
